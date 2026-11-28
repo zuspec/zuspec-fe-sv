@@ -6,11 +6,13 @@ import pytest
 from zuspec.fe.sv import class_from_typedef, compile, extern_stub_bodies
 from zuspec.fe.sv.proc_mapper import ProcMapper, field_index
 from zuspec.ir.core.data_type import DataTypeInt
-from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprBin, ExprCall,
-                                 ExprHierarchical, ExprRefField, ExprRefLocal)
+from zuspec.ir.core.expr import (AugOp, ExprAttribute, ExprAwait, ExprBin, ExprCall,
+                                 ExprConstant, ExprHierarchical, ExprRefField,
+                                 ExprRefLocal)
 from zuspec.ir.core.fields import SignalDirection
 from zuspec.ir.core.proc_block import ExprInReset, ProcKind
-from zuspec.ir.core.stmt import StmtAnnAssign, StmtAssign, StmtExpr, StmtIf, StmtWhile
+from zuspec.ir.core.stmt import (StmtAnnAssign, StmtAssign, StmtAugAssign, StmtExpr,
+                                 StmtIf, StmtWhile)
 
 SPEC = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..",
                                      "fw-hdl-spec"))
@@ -105,10 +107,67 @@ package p;
     fw_from_sync #(int) q;
     virtual task run(); int x; q.get(x); x = p.get_if() == null; endtask
   endclass
+  class tsx extends fw_component implements api_if, fw_run_if;
+    `fw_component_utils(tsx)
+    fw_export #(api_if) t;
+    fw_input #(int) d;
+    fw_output #(int) e [2];
+    fw_from_sync #(int) q;
+    int n;
+    task helper(); e[1].write(n); endtask
+    virtual task run(); int x; q.get(x); n = x; helper(); endtask
+    virtual task xfer(output int y, input int x); y = d.read(); n = x; endtask
+  endclass
+  interface class fn_if;
+    pure virtual function int peek();
+    pure virtual function int count();
+  endclass
+  class fx extends fw_component implements fn_if;
+    `fw_component_utils(fx)
+    fw_export #(fn_if) t;
+    fw_input #(int) d;
+    int k;
+    virtual function int peek(); return d.read() + k; endfunction
+    virtual function int count(); return k; endfunction
+  endclass
+  // n++ and friends write n (FW-E-EMIT-RUN); each run() is otherwise a
+  // hand-off (it takes from q)
+  class ri extends fw_component implements fw_run_if;
+    `fw_component_utils(ri)
+    fw_from_sync #(int) q;
+    int n;
+    virtual task run(); int x; q.get(x); n++; endtask
+  endclass
+  class rd extends fw_component implements fw_run_if;
+    `fw_component_utils(rd)
+    fw_from_sync #(int) q;
+    int n;
+    virtual task run(); int x; q.get(x); --n; endtask
+  endclass
+  class rc extends fw_component implements fw_run_if;
+    `fw_component_utils(rc)
+    fw_from_sync #(int) q;
+    int n;
+    virtual task run(); int x; q.get(x); n += x; endtask
+  endclass
+  class rh extends fw_component implements fw_run_if;
+    `fw_component_utils(rh)
+    fw_from_sync #(int) q;
+    int n;
+    task bump(); n <<= 1; endtask
+    virtual task run(); int x; q.get(x); bump(); endtask
+  endclass
+  class si extends fw_component implements fw_step_if;
+    `fw_component_utils(si)
+    int n, m, k, j;
+    virtual function void step(); n++; ++m; k--; j ^= 3; endfunction
+  endclass
 endpackage
 module __top; typedef p::cnt C; typedef p::two T; typedef p::multi M;
   typedef p::badw B; typedef p::tm TM; typedef p::tk TK; typedef p::ho HO;
-  typedef p::hx HX; typedef p::hb HB; endmodule
+  typedef p::hx HX; typedef p::hb HB; typedef p::tsx TSX; typedef p::fx FX;
+  typedef p::ri RI; typedef p::rd RD; typedef p::rc RC; typedef p::rh RH;
+  typedef p::si SI; endmodule
 '''
 
 
@@ -193,12 +252,14 @@ def test_emit_run_and_time(comp):
 def test_emit_run_handoff(comp):
     """A run() that only calls crossings and an API port (D7 of
     docs/design/xtor-shell-plan.md) emits: it is the bridge's, and stays a
-    TASK block for check_xing; tm's run() writes a pin and does not."""
+    TASK block for check_task_signal, with its port call; tm's run() writes
+    a pin and does not."""
     blocks, errs = _errs(comp, "HO", emit=True)
     assert errs == [], errs
     (t,) = [b for b in blocks if b.kind == ProcKind.TASK]
     assert (t.name, t.writes, t.reads) == ("run", [], [])
     assert [(list(u.path), u.method) for u in t.xing_uses] == [(["q"], "get"), (["r"], "put")]
+    assert [(c.path, c.method) for c in t.port_calls] == [(["p"], "xfer")]
 
 
 def _int(t):
@@ -258,11 +319,76 @@ def test_task_code_unmapped(comp):
 def test_task_block(comp):
     """run() and the task it calls: a TASK block with its code (run's own:
     the call of put() and y's write), its reads and writes. A step block
-    and run() writing a (a default and a drive), and a comb block and
-    run() writing y, are left to check_xing."""
+    and run() writing a, and a comb block and run() writing y, are left to
+    check_task_signal (task code writes no signal)."""
     blocks, errs = _errs(comp, "TK")
     assert errs == [], errs
     (t,) = [b for b in blocks if b.kind == ProcKind.TASK]
     assert (t.name, t.func, len(t.body)) == ("run", "run", 2)
     assert sorted(t.writes) == [["a"], ["b"], ["y"]]
     assert t.reads == [["i"]]
+
+
+def test_task_signal_blocks(comp):
+    """Step 9.2 (FW-E-TASK-SIGNAL): an export's API task that reads a pin
+    and has no crossing is a TASK block too; a task run() calls is covered
+    by run()'s block, an element write by its array. Task blocks list
+    signals only: the field n is not in writes."""
+    m = ProcMapper(type_fn=_int, fields={"t": 0, "d": 1, "e": 2, "q": 3, "n": 4})
+    blocks = m.map(class_from_typedef(comp, "__top", "TSX"))
+    assert m.reporter.errors == [], m.reporter.report()
+    by = {b.name: b for b in blocks}
+    assert sorted(by) == ["run", "xfer"]
+    assert (by["run"].writes, by["run"].reads) == ([["e"]], [])
+    assert (by["xfer"].writes, by["xfer"].reads) == ([], [["d"]])
+
+
+def test_api_impls(comp):
+    """Step 9.6: each API method the class implements that touches a signal
+    or calls through a port is an ApiImpl, a task (tsx's xfer) or a
+    function (fx's peek); one that touches only fields (count) is not."""
+    m = ProcMapper(type_fn=_int, fields={"t": 0, "d": 1, "e": 2, "q": 3, "n": 4})
+    m.map(class_from_typedef(comp, "__top", "TSX"))
+    assert [(a.name, a.task, a.reads) for a in m.api_impls] == [("xfer", True, [["d"]])]
+    m = ProcMapper(type_fn=_int, fields={"t": 0, "d": 1, "k": 2})
+    assert m.map(class_from_typedef(comp, "__top", "FX")) == []
+    assert m.reporter.errors == [], m.reporter.report()
+    assert [(a.name, a.task, a.reads, a.writes) for a in m.api_impls] == [
+        ("peek", False, [["d"]], [])]
+
+
+@pytest.mark.parametrize("t,op", [("RI", AugOp.Add), ("RD", AugOp.Sub), ("RC", AugOp.Add)])
+def test_run_incdec_compound(comp, t, op):
+    """n++, --n and n += x in run() write the field n: run() is not a
+    hand-off (FW-E-EMIT-RUN with emit=True, as for n = n + 1), and the
+    task body maps (no FW-W-TASK-MAP) to a StmtAugAssign of n."""
+    _, errs = _errs(comp, t)
+    assert errs == [], errs
+    _, errs = _errs(comp, t, emit=True)
+    assert [e.split(":")[0] for e in errs] == ["FW-E-EMIT-RUN"], errs
+    m = ProcMapper(type_fn=_int, fields={"q": 0, "n": 1})
+    (b,) = m.map(class_from_typedef(comp, "__top", t))
+    assert m.reporter.errors == [] and m.reporter.get_warnings() == [], m.reporter.report()
+    a = b.body[-1]
+    assert isinstance(a, StmtAugAssign) and a.op == op, a
+    assert isinstance(a.target, ExprRefField) and a.target.index == 1, a.target
+    # a field, not a signal: not in the task block's (signal) writes
+    assert b.writes == []
+
+
+def test_run_compound_in_callee(comp):
+    """A compound assignment in a task run() calls is a write of run()."""
+    _, errs = _errs(comp, "RH", emit=True)
+    assert [e.split(":")[0] for e in errs] == ["FW-E-EMIT-RUN"], errs
+
+
+def test_step_incdec_compound(comp):
+    """n++, ++m, k--, j ^= 3 in step(): StmtAugAssign writes of each field,
+    in the block's writes."""
+    cls, (b,) = _map(comp, "SI")
+    assert b.writes == [["n"], ["m"], ["k"], ["j"]]
+    assert [(type(s), s.op, s.target.index) for s in b.body] == [
+        (StmtAugAssign, AugOp.Add, 0), (StmtAugAssign, AugOp.Add, 1),
+        (StmtAugAssign, AugOp.Sub, 2), (StmtAugAssign, AugOp.BitXor, 3)]
+    assert [s.value.value for s in b.body] == [1, 1, 1, 3]
+    assert all(isinstance(s.value, ExprConstant) for s in b.body)

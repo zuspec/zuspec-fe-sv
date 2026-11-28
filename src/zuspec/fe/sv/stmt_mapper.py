@@ -14,11 +14,33 @@ from zuspec.ir.core.stmt import (
     StmtContinue,
     StmtExpr,
     StmtAnnAssign,
+    StmtAugAssign,
 )
-from zuspec.ir.core.expr import ExprRefLocal, ExprConstant, ExprRefUnresolved
+from zuspec.ir.core.expr import AugOp, ExprRefLocal, ExprConstant, ExprRefUnresolved
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.expr_mapper import ExprMapper
+
+
+_BO = pyslang.ast.BinaryOperator
+_UO = pyslang.ast.UnaryOperator
+
+# ``t op= v``: the compound assignments with an IR operator.
+_AUG = {_BO.Add: AugOp.Add, _BO.Subtract: AugOp.Sub, _BO.Multiply: AugOp.Mult,
+        _BO.Divide: AugOp.Div, _BO.Mod: AugOp.Mod, _BO.BinaryAnd: AugOp.BitAnd,
+        _BO.BinaryOr: AugOp.BitOr, _BO.BinaryXor: AugOp.BitXor,
+        _BO.LogicalShiftLeft: AugOp.LShift, _BO.ArithmeticShiftLeft: AugOp.LShift,
+        _BO.LogicalShiftRight: AugOp.RShift}
+
+# ``t++``/``++t``/``t--``/``--t`` as statements: ``t += 1``/``t -= 1``.
+_INCDEC = {_UO.Postincrement: AugOp.Add, _UO.Preincrement: AugOp.Add,
+           _UO.Postdecrement: AugOp.Sub, _UO.Predecrement: AugOp.Sub}
+
+
+def is_incdec(sv_expr) -> bool:
+    """True if *sv_expr* is ``t++``, ``++t``, ``t--`` or ``--t``."""
+    return getattr(sv_expr, "kind", None) == pyslang.ast.ExpressionKind.UnaryOp \
+        and sv_expr.op in _INCDEC
 
 
 class StmtMapper:
@@ -169,6 +191,10 @@ class StmtMapper:
             # Check if it's an assignment
             if expr_kind == pyslang.ast.ExpressionKind.Assignment:
                 return self._map_assignment(sv_expr)
+
+            # t++, ++t, t--, --t: a write of t (StmtAugAssign)
+            if is_incdec(sv_expr):
+                return self._map_incdec(sv_expr)
             
             # Otherwise, it's just an expression statement
             expr = self.expr_mapper.map_expression(sv_expr)
@@ -188,6 +214,10 @@ class StmtMapper:
             if not hasattr(sv_expr, 'left'):
                 self.error_reporter.error("Assignment missing left side")
                 return None
+
+            # t op= v: slang's right side is ``<lvalue ref> op v``
+            if getattr(sv_expr, 'isCompound', False):
+                return self._map_compound(sv_expr)
             
             target_expr = self.expr_mapper.map_expression(sv_expr.left)
             if not target_expr:
@@ -209,6 +239,33 @@ class StmtMapper:
             self.error_reporter.error(f"Error mapping assignment: {str(e)}")
             return None
     
+    def _map_compound(self, sv_expr) -> Optional[StmtAugAssign]:
+        """``t op= v`` as ``StmtAugAssign(t, op, v)``."""
+        op = _AUG.get(sv_expr.op)
+        if op is None:
+            self.error_reporter.error(
+                f"Unsupported compound assignment: {str(sv_expr.syntax).strip()}")
+            return None
+        rhs = sv_expr.right
+        if getattr(rhs, 'kind', None) != pyslang.ast.ExpressionKind.BinaryOp:
+            self.error_reporter.error(
+                f"Unexpected compound assignment form: {str(sv_expr.syntax).strip()}")
+            return None
+        target = self.expr_mapper.map_expression(sv_expr.left)
+        value = self.expr_mapper.map_expression(rhs.right)
+        if target is None or value is None:
+            return None
+        return StmtAugAssign(target=target, op=op, value=value)
+
+    def _map_incdec(self, sv_expr) -> Optional[StmtAugAssign]:
+        """``t++``/``++t`` as ``t += 1``, ``t--``/``--t`` as ``t -= 1``
+        (as a statement, pre and post are the same)."""
+        target = self.expr_mapper.map_expression(sv_expr.operand)
+        if target is None:
+            return None
+        return StmtAugAssign(target=target, op=_INCDEC[sv_expr.op],
+                             value=ExprConstant(value=1))
+
     def _map_var_decl(self, sv_stmt) -> Optional[StmtAnnAssign]:
         """``T x = init;``: a typed local (``ir_type``), its initializer
         as the value."""

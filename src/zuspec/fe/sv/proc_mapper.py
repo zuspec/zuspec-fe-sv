@@ -9,15 +9,22 @@ The blocks of a class (spec ``semantics/processes.md``, "Process kinds"):
 - ``reset_state()`` (``fw_reset_state_if``) is split over the step blocks
   by what each of its statements writes (``reset_body``);
 - ``run()`` of a class implementing ``fw_run_if`` (with the component
-  functions and tasks it calls): a ``ProcKind.TASK`` block with the paths
-  it ``reads`` and ``writes`` (its crossing ports, checked by
-  zuspec-synth's ``check_xing``). Each other task of a user class that
-  calls a task-to-sync crossing's method (an export's ``access()``, say)
-  is a ``ProcKind.TASK`` block too, named for the task. A task block's
+  functions and tasks it calls): a ``ProcKind.TASK`` block with the
+  signals it ``reads`` and ``writes`` (``read()``/``write()``; component
+  fields are not listed) and the API methods it calls through ports
+  (``port_calls``), checked by zuspec-synth's ``check_task_signal``
+  (``FW-E-TASK-SIGNAL``: task code touches no signal). Each other task of a user class that calls a
+  task-to-sync crossing's method (an export's ``access()``, say), or that
+  touches a signal and is not reached from ``run()``, is a
+  ``ProcKind.TASK`` block too, named for the task. A task block's
   ``body`` and ``args`` are the task's code (ProcBlock): blocking calls
   in ``ExprAwait``, and ``i = p.get_if(); i.m(...)`` on API port ``p`` as
   ``p.m(...)`` on the endpoint (``ExprHierarchical([p])``), ``i`` dropped.
   Code it cannot map leaves the body empty, with ``FW-W-TASK-MAP``.
+- each method of an API the class implements (a task or a function) that
+  touches a signal or calls through a port: an ``ApiImpl`` in
+  :attr:`ProcMapper.api_impls` (the caller sets ``api_impls``), task code
+  when a call from task code through a port reaches it.
 
 A call of a crossing's method (``fw_to_sync``/``fw_from_sync``, on a path
 from the component) is recorded in the block's ``xing_uses``, for
@@ -27,7 +34,10 @@ argument as its target), which zuspec-synth's crossing lowering rewrites.
 
 In a body, ``s.write(v)`` is an assignment to ``s`` and ``s.read()`` is
 ``s`` itself: a step block's assignments are registers, a comb block's
-wires. A plain assignment to a component field is a write of that field.
+wires. An assignment to a component field is a write of that field: plain
+(``StmtAssign``), compound or an increment/decrement statement (``t op= v``,
+``t++``, ``--t``: ``StmtAugAssign``); each counts as a write for the
+checks below.
 ``fw_domain #(fw_reset_kind)::in_reset(x)`` is ``ExprInReset`` on the reset
 domain of ``x``. ``ProcBlock.writes`` lists the paths each block writes,
 including the writes of the component functions it calls.
@@ -37,10 +47,8 @@ the message:
 
 - a write whose target is not a path from the component (a signal handle
   in a local, say): ``FW-E-WRITE-PATH``;
-- a path written by two step or comb blocks: ``FW-E-WRITE-MULTI``. A
-  path written by a block and ``run()`` is ``check_xing``'s: a comb block
-  and task code is the error there, a step block and task code is the
-  port's default (C5);
+- a path written by two step or comb blocks: ``FW-E-WRITE-MULTI`` (task
+  code writes no signal: ``check_task_signal``);
 - with ``emit=True`` (a back end lowering the class to RTL): a class
   implementing ``fw_run_if`` whose ``run()`` does more than hand off
   (it writes or reads component state or pins, or uses time; crossing
@@ -59,12 +67,13 @@ from zuspec.ir.core.domain import DomainRef
 from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprHierarchical,
                                  ExprHierarchicalElem)
 from zuspec.ir.core.fields import SignalDirection
-from zuspec.ir.core.proc_block import ExprInReset, ProcBlock, ProcKind, SyncXingUse
+from zuspec.ir.core.proc_block import (ApiImpl, ExprInReset, PortCall, ProcBlock, ProcKind,
+                                       SyncXingUse)
 from zuspec.ir.core.stmt import Arg, StmtAssign
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.expr_mapper import ExprMapper
-from zuspec.fe.sv.stmt_mapper import StmtMapper
+from zuspec.fe.sv.stmt_mapper import StmtMapper, is_incdec
 
 _EK = pyslang.ast.ExpressionKind
 _SK = pyslang.ast.SymbolKind
@@ -201,9 +210,13 @@ class _Scan:
         self.chain = _chain(cls)
         self.writes: List[List[str]] = []
         self.reads: List[List[str]] = []
+        self.sig_writes: List[List[str]] = []   # signals only (write()), not fields
+        self.sig_reads: List[List[str]] = []    # read(); a select's whole base
         self.bad: List[str] = []
         self.time: List[str] = []
         self.xing: List[tuple] = []          # (path, method), first use first
+        self.port_calls: List[tuple] = []    # (endpoint path, method), first first
+        self._alias: Dict[str, List[str]] = {}   # API local -> its endpoint
         self._seen: List[str] = []
 
     def _w(self, p):
@@ -222,9 +235,18 @@ class _Scan:
                 # the visitor does not enter a local's initializer
                 init = getattr(n.symbol, "initializer", None)
                 if init is not None:
+                    ep = _get_if(init)
+                    if ep is not None and _api_local(n.symbol):
+                        self._alias[n.symbol.name] = ep
                     init.visit(v)
-            elif k == _EK.Assignment:
-                left = n.left
+            elif k == _EK.Assignment or is_incdec(n):
+                # t = v, t op= v, t++, ++t, t--, --t: all write t
+                left = n.left if k == _EK.Assignment else n.operand
+                if k == _EK.Assignment and left.kind == _EK.NamedValue \
+                        and _api_local(left.symbol):
+                    ep = _get_if(n.right)
+                    if ep is not None:
+                        self._alias[left.symbol.name] = ep
                 p = _target_path(left)
                 if p is not None:
                     self._w(p)
@@ -235,7 +257,15 @@ class _Scan:
                 name = getattr(s, "name", "")
                 owner = _owner(s)
                 tc = getattr(n, "thisClass", None)
-                if owner in _XING and tc is not None:
+                ep = None
+                if tc is not None and name != "get_if":
+                    ep = _get_if(tc)
+                    if ep is None and tc.kind == _EK.NamedValue:
+                        ep = self._alias.get(tc.symbol.name)
+                if ep is not None:
+                    if (ep, name) not in self.port_calls:
+                        self.port_calls.append((ep, name))
+                elif owner in _XING and tc is not None:
                     p = _path(tc)
                     if p is not None and (p, name) not in self.xing:
                         self.xing.append((p, name))
@@ -245,10 +275,16 @@ class _Scan:
                         self._w(p)
                     else:
                         self.bad.append(str(n.syntax).strip())
+                    sp = _target_path(tc)
+                    if sp is not None and sp not in self.sig_writes:
+                        self.sig_writes.append(sp)
                 elif name == "read" and tc is not None and owner.startswith("fw_"):
                     p = _path(tc)
                     if p is not None and p not in self.reads:
                         self.reads.append(p)
+                    sp = _target_path(tc)
+                    if sp is not None and sp not in self.sig_reads:
+                        self.sig_reads.append(sp)
                 elif owner == "fw_time" or (owner == "fw_domain" and name in _DOMAIN_WAIT):
                     self.time.append(str(n.syntax).strip())
                 elif tc is None and owner in self.chain:
@@ -266,6 +302,49 @@ def _uses(sc: _Scan) -> List[SyncXingUse]:
     return [SyncXingUse(path=list(p), method=m) for p, m in sc.xing]
 
 
+def _calls(sc: _Scan) -> List[PortCall]:
+    return [PortCall(path=list(p), method=m) for p, m in sc.port_calls]
+
+
+def _api_methods(cls) -> List[str]:
+    """The methods of the APIs (interface classes outside fw_hdl_pkg, with
+    the ones they extend) that class *cls* and its bases implement."""
+    out: List[str] = []
+    seen = set()
+
+    def walk(i):
+        g = getattr(i, "genericClass", None)
+        key = str(getattr(i, "hierarchicalPath", "")) or i.name
+        if key in seen:
+            return
+        seen.add(key)
+        if key.startswith("fw_hdl_pkg::") or (g is not None and str(
+                getattr(g, "hierarchicalPath", "")).startswith("fw_hdl_pkg::")):
+            return
+        for m in i:
+            if m.kind == _SK.MethodPrototype and m.name not in out:
+                out.append(m.name)
+        for b in getattr(i, "implementedInterfaces", None) or []:
+            walk(b.canonicalType if hasattr(b, "canonicalType") else b)
+    c = cls
+    while c is not None:
+        for i in c.implementedInterfaces:
+            walk(i.canonicalType if hasattr(i, "canonicalType") else i)
+        c = _base(c)
+    return out
+
+
+def _find_sub(cls, name):
+    """Subroutine *name* of class *cls* or its nearest base declaring it."""
+    c = cls
+    while c is not None:
+        for m in c:
+            if m.kind == _SK.Subroutine and m.name == name:
+                return m
+        c = _base(c)
+    return None
+
+
 def _user_tasks(cls) -> list:
     """The tasks of class *cls* and its bases outside fw_hdl_pkg, most
     derived first, one per name."""
@@ -280,17 +359,6 @@ def _user_tasks(cls) -> list:
                 out.append(m)
         c = _base(c)
     return out
-
-
-def task_writes(cls) -> List[List[str]]:
-    """The paths ``run()`` of class *cls* writes, with the component
-    functions and tasks it calls (``[]`` without ``fw_run_if``)."""
-    if RUN_IF not in implemented(cls):
-        return []
-    run = cls.find("run")
-    if run is None or run.kind != _SK.Subroutine:
-        return []
-    return _Scan(cls).sub(run).writes
 
 
 class _ProcExprMapper(ExprMapper):
@@ -404,6 +472,12 @@ class _ProcStmtMapper(StmtMapper):
             self._owner._wrote(p)
         return super()._map_assignment(sv_expr)
 
+    def _map_incdec(self, sv_expr):
+        p = _path(sv_expr.operand)
+        if p is not None:
+            self._owner._wrote(p)
+        return super()._map_incdec(sv_expr)
+
     def _map_var_decl(self, sv_stmt):
         al = self._owner._aliases
         sym = sv_stmt.symbol
@@ -442,6 +516,7 @@ class ProcMapper:
         self._sm.type_fn = type_fn
         self._writes: List[List[str]] = []
         self._aliases: Optional[Dict[str, List[str]]] = None   # task code: API locals
+        self.api_impls: List[ApiImpl] = []   # set by map()
 
     def _wrote(self, p: List[str]) -> None:
         if p not in self._writes:
@@ -523,6 +598,7 @@ class ProcMapper:
                         if not any(b.name == fn for b in blocks):
                             add(fn, kind, fn)
             c = _base(c)
+        reached = set()                      # the tasks run()'s block covers
         if RUN_IF in ifs:
             run = cls.find("run")
             sc = _Scan(cls).sub(run if run is not None and run.kind == _SK.Subroutine
@@ -539,18 +615,33 @@ class ProcMapper:
                 body, args = self._task(cls, run)
                 blocks.append(ProcBlock(name="run", kind=ProcKind.TASK, func="run",
                                         body=body, args=args,
-                                        writes=sc.writes, reads=sc.reads,
-                                        xing_uses=_uses(sc)))
+                                        writes=sc.sig_writes, reads=sc.sig_reads,
+                                        xing_uses=_uses(sc), port_calls=_calls(sc)))
+                reached = set(sc._seen)
         for t in _user_tasks(cls):
             if any(b.func == t.name for b in blocks):
                 continue
             sc = _Scan(cls).sub(t)
-            if sc.xing:
+            # A task that touches signals is task code too (an export's API
+            # task, say): its own block, unless run()'s block covers it.
+            if sc.xing or ((sc.sig_reads or sc.sig_writes) and t.name not in reached):
                 body, args = self._task(cls, t)
                 blocks.append(ProcBlock(name=t.name, kind=ProcKind.TASK, func=t.name,
                                         body=body, args=args,
-                                        writes=sc.writes, reads=sc.reads,
-                                        xing_uses=_uses(sc)))
+                                        writes=sc.sig_writes, reads=sc.sig_reads,
+                                        xing_uses=_uses(sc), port_calls=_calls(sc)))
+        # The API methods the class implements, task or function: task code
+        # when a call through a port reaches them from task code.
+        self.api_impls = []
+        for name in _api_methods(cls):
+            sub = _find_sub(cls, name)
+            if sub is None or sub.body is None:
+                continue
+            sc = _Scan(cls).sub(sub)
+            if sc.sig_reads or sc.sig_writes or sc.port_calls:
+                self.api_impls.append(ApiImpl(name=name, task=_is_task(sub),
+                                              reads=sc.sig_reads, writes=sc.sig_writes,
+                                              port_calls=_calls(sc)))
         self._write_multi(cls, blocks)
         if RESET_STATE_IF in ifs:
             self._reset_state(cls, blocks)
@@ -558,7 +649,7 @@ class ProcMapper:
 
     def _write_multi(self, cls, blocks: List[ProcBlock]) -> None:
         """FW-E-WRITE-MULTI: a path (or a path and one under it) written by
-        two step or comb blocks (task blocks: ``check_xing``)."""
+        two step or comb blocks (task blocks write none: ``check_task_signal``)."""
         writers = [(b.name, b.writes) for b in blocks if b.kind != ProcKind.TASK]
         seen = set()
         for i, (na, wa) in enumerate(writers):
