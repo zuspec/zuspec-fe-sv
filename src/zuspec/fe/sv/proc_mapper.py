@@ -26,7 +26,7 @@ The blocks of a class (spec ``semantics/processes.md``, "Process kinds"):
   :attr:`ProcMapper.api_impls` (the caller sets ``api_impls``), task code
   when a call from task code through a port reaches it.
 
-A call of a crossing's method (``fw_to_sync``/``fw_from_sync``, on a path
+A call of a crossing's method (``fw_to_sync``/``fw_from_sync``/``fw_sync_notify``, on a path
 from the component) is recorded in the block's ``xing_uses``, for
 zuspec-synth's ``check_sync_xing``; in a step or comb body it is
 ``ExprCall(ExprAttribute(<crossing field>, method), args)`` (an output
@@ -85,7 +85,7 @@ RUN_IF = "fw_run_if"
 
 _MACRO = {"__fw_step_": ProcKind.STEP, "__fw_comb_": ProcKind.COMB}
 _DOMAIN_WAIT = ("tick", "wait_reset_done", "wait_assert")
-_XING = ("fw_to_sync", "fw_from_sync")
+_XING = ("fw_to_sync", "fw_from_sync", "fw_sync_notify")
 _EP = ("fw_port", "fw_export", "fw_socket")
 _DIR = {pyslang.ast.ArgumentDirection.In: SignalDirection.INPUT,
         pyslang.ast.ArgumentDirection.Out: SignalDirection.OUTPUT,
