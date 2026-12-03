@@ -26,6 +26,10 @@ from zuspec.ir.core.expr import (
     BoolOp,
     ExprBool,
     ExprIfExp,
+    ExprConcat,
+    ExprReplicate,
+    ExprPartSelect,
+    ExprRefParam,
 )
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.config import SVToZuspecConfig
@@ -56,6 +60,9 @@ class ExprMapper:
         self._field_context: dict = {}  # field name → index in DataTypeComponent.fields
         #: Maps a slang type to an IR type, for casts (set by the class mapper).
         self.type_fn = None
+        #: Called with each unpacked-array parameter an expression names
+        #: (a package's ``localparam`` table), which maps to ``ExprRefParam``.
+        self.on_param = None
 
     def set_field_context(self, field_map: dict) -> None:
         """Set the field name→index map used to resolve ClassProperty references."""
@@ -103,6 +110,12 @@ class ExprMapper:
                 return self._map_conditional(sv_expr)
             elif expr_kind == pyslang.ast.ExpressionKind.Inside:
                 return self._map_inside(sv_expr)
+            elif expr_kind == pyslang.ast.ExpressionKind.Concatenation:
+                return self._map_concatenation(sv_expr)
+            elif expr_kind == pyslang.ast.ExpressionKind.Replication:
+                return self._map_replication(sv_expr)
+            elif expr_kind == pyslang.ast.ExpressionKind.RangeSelect:
+                return self._map_range_select(sv_expr)
             else:
                 self.error_reporter.error(f"Unsupported expression kind: {expr_kind}")
                 return None
@@ -262,7 +275,10 @@ class ExprMapper:
     def _map_integer_literal(self, sv_expr) -> Optional[ExprConstant]:
         """Map integer literal."""
         try:
-            return ExprConstant(value=int(sv_expr.value))
+            # A sized literal (``1'b0``) keeps its width: a concatenation
+            # needs it.
+            width = 0 if sv_expr.isUnsizedInteger else sv_expr.type.bitWidth
+            return ExprConstant(value=int(sv_expr.value), width=width)
         except Exception as e:
             self.error_reporter.error(f"Error mapping integer literal: {str(e)}")
             return None
@@ -289,11 +305,68 @@ class ExprMapper:
                     and name in self._field_context):
                 idx = self._field_context[name]
                 return ExprRefField(base=TypeExprRefSelf(), index=idx)
+            if sym.kind == pyslang.ast.SymbolKind.Parameter:
+                # A scalar parameter is its value; a table (an unpacked
+                # array) is a reference to it, by name.
+                if getattr(sym.type, 'isUnpackedArray', False):
+                    if self.on_param is not None:
+                        self.on_param(sym)
+                    return ExprRefParam(name=name)
+                if getattr(sym.type, 'isIntegral', False):
+                    return ExprConstant(value=int(sym.value.value),
+                                        width=sym.type.bitWidth)
             return ExprRefLocal(name=name)
         except Exception as e:
             self.error_reporter.error(f"Error mapping named value: {str(e)}")
             return None
     
+    def _map_concatenation(self, sv_expr) -> Optional[ExprConcat]:
+        """``{a, b, ...}``, the first operand most significant."""
+        values = [self.map_expression(o) for o in sv_expr.operands]
+        if any(v is None for v in values):
+            return None
+        return ExprConcat(values=values)
+
+    def _map_replication(self, sv_expr) -> Optional[ExprReplicate]:
+        """``{n{v}}`` with a constant count."""
+        n = sv_expr.count.constant
+        value = self.map_expression(sv_expr.concat)
+        if n is None or value is None:
+            self.error_reporter.error(f"replication: '{sv_expr.syntax}'")
+            return None
+        return ExprReplicate(count=int(n.value), value=value)
+
+    def _map_range_select(self, sv_expr) -> Optional[ExprPartSelect]:
+        """``x[h:l]`` (constant bounds), ``x[b +: w]`` and ``x[b -: w]``
+        (constant width), as ``ExprPartSelect`` from the lowest bit."""
+        K = pyslang.ast.RangeSelectionKind
+        value = self.map_expression(sv_expr.value)
+        if value is None:
+            return None
+        kind = sv_expr.selectionKind
+        if kind == K.Simple:
+            h, l = sv_expr.left.constant, sv_expr.right.constant
+            if h is None or l is None:
+                self.error_reporter.error(f"part select with variable bounds: '{sv_expr.syntax}'")
+                return None
+            h, l = int(h.value), int(l.value)
+            return ExprPartSelect(value=value, base=ExprConstant(value=min(h, l)),
+                                  width=abs(h - l) + 1)
+        w = sv_expr.right.constant
+        if w is None:
+            self.error_reporter.error(f"part select with a variable width: '{sv_expr.syntax}'")
+            return None
+        w = int(w.value)
+        base = self.map_expression(sv_expr.left)
+        if base is None:
+            return None
+        if kind == K.IndexedDown and w != 1:
+            if isinstance(base, ExprConstant):
+                base = ExprConstant(value=base.value - (w - 1))
+            else:
+                base = ExprBin(lhs=base, op=BinOp.Sub, rhs=ExprConstant(value=w - 1))
+        return ExprPartSelect(value=value, base=base, width=w)
+
     def _map_member_access(self, sv_expr) -> Optional[ExprAttribute]:
         """Map member access (obj.field)."""
         try:

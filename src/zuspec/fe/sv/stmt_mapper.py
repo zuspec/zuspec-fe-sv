@@ -16,7 +16,8 @@ from zuspec.ir.core.stmt import (
     StmtAnnAssign,
     StmtAugAssign,
 )
-from zuspec.ir.core.expr import AugOp, ExprRefLocal, ExprConstant, ExprRefUnresolved
+from zuspec.ir.core.expr import (AugOp, BinOp, ExprBin, ExprCall, ExprRefLocal, ExprConstant,
+                                 ExprRefUnresolved)
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.expr_mapper import ExprMapper
@@ -69,13 +70,25 @@ class StmtMapper:
     
     def map_statement(self, sv_stmt) -> Optional[Stmt]:
         """Map a SystemVerilog statement to Zuspec IR.
-        
+
+        The statement's attributes (``(* fw_ii = 1 *) forever ...``) become
+        the result's ``annotations``.
+
         Args:
             sv_stmt: The slang statement object
-            
+
         Returns:
             Zuspec IR Stmt or None on error
         """
+        ret = self._map_statement(sv_stmt)
+        if ret is not None and not isinstance(ret, list):
+            from zuspec.fe.sv.function_mapper import syntax_attributes
+            anns = syntax_attributes(getattr(sv_stmt, "syntax", None))
+            if anns:
+                ret.annotations = list(ret.annotations) + anns
+        return ret
+
+    def _map_statement(self, sv_stmt) -> Optional[Stmt]:
         if sv_stmt is None:
             return None
         
@@ -339,26 +352,79 @@ class StmtMapper:
             return None
     
     def _map_for_loop(self, sv_stmt) -> Optional[StmtFor]:
-        """Map for loop."""
+        """``for (v = a; v op b; step)`` with one loop variable, as
+        ``for v in range(a, stop, k)`` (``StmtFor`` over a call of
+        ``range``): ``v < b`` stops at ``b``, ``v <= b`` at ``b + 1``,
+        ``v > b`` at ``b`` and ``v >= b`` at ``b - 1``; the step is
+        ``v++``/``v--`` or ``v += k``/``v -= k`` with a constant ``k``,
+        counting up for ``<``/``<=`` and down for ``>``/``>=``. A loop
+        variable declared in the header is declared before the loop (slang
+        puts its declaration there). Any other form is an error."""
         try:
-            # Get loop variable initialization
-            # In SystemVerilog: for (int i = 0; i < n; i++)
-            # We need to extract: target, iter, body
-            
-            # For now, create a simplified mapping
-            # TODO: Properly handle SV for loop semantics
-            
-            # Create a dummy target and iter
-            target = ExprRefLocal(name="i")  # Placeholder
-            iter_expr = ExprRefLocal(name="range")  # Placeholder
-            
-            # Map body
-            body = []
-            if hasattr(sv_stmt, 'body') and sv_stmt.body:
-                body = self.map_statements(sv_stmt.body)
-            
-            return StmtFor(target=target, iter=iter_expr, body=body, orelse=[])
-            
+            def bad(why):
+                self.error_reporter.error(f"for loop: {why}: '{sv_stmt.syntax}'")
+                return None
+
+            loop_vars = list(getattr(sv_stmt, 'loopVars', None) or [])
+            inits = list(getattr(sv_stmt, 'initializers', None) or [])
+            if len(loop_vars) + len(inits) != 1:
+                return bad("one loop variable")
+            if loop_vars:
+                sym, start = loop_vars[0], loop_vars[0].initializer
+            else:
+                i = inits[0]
+                if i.kind != pyslang.ast.ExpressionKind.Assignment \
+                        or getattr(i, 'isCompound', False) \
+                        or i.left.kind != pyslang.ast.ExpressionKind.NamedValue:
+                    return bad("the initializer is not 'v = a'")
+                sym, start = i.left.symbol, i.right
+            if start is None:
+                return bad("no initial value")
+
+            def is_var(e):
+                return e is not None and e.kind == pyslang.ast.ExpressionKind.NamedValue \
+                    and e.symbol == sym
+
+            cond = sv_stmt.stopExpr
+            down = {_BO.LessThan: False, _BO.LessThanEqual: False,
+                    _BO.GreaterThan: True, _BO.GreaterThanEqual: True}
+            if cond is None or cond.kind != pyslang.ast.ExpressionKind.BinaryOp \
+                    or cond.op not in down or not is_var(cond.left):
+                return bad("the condition is not 'v < b', 'v <= b', 'v > b' or 'v >= b'")
+            steps = list(sv_stmt.steps)
+            if len(steps) != 1:
+                return bad("one step")
+            st = steps[0]
+            if is_incdec(st) and is_var(st.operand):
+                k = 1 if _INCDEC[st.op] == AugOp.Add else -1
+            elif st.kind == pyslang.ast.ExpressionKind.Assignment \
+                    and getattr(st, 'isCompound', False) and is_var(st.left) \
+                    and st.right.kind == pyslang.ast.ExpressionKind.BinaryOp \
+                    and st.right.op in (_BO.Add, _BO.Subtract) \
+                    and isinstance(self.expr_mapper.map_expression(st.right.right),
+                                   ExprConstant):
+                k = self.expr_mapper.map_expression(st.right.right).value
+                if st.right.op == _BO.Subtract:
+                    k = -k
+            else:
+                return bad("the step is not 'v++', 'v--', 'v += k' or 'v -= k'")
+            if k == 0 or (k < 0) != down[cond.op]:
+                return bad("the step does not move towards the bound")
+
+            first = self.expr_mapper.map_expression(start)
+            stop = self.expr_mapper.map_expression(cond.right)
+            if first is None or stop is None:
+                return None
+            if cond.op == _BO.LessThanEqual:
+                stop = ExprBin(lhs=stop, op=BinOp.Add, rhs=ExprConstant(value=1))
+            elif cond.op == _BO.GreaterThanEqual:
+                stop = ExprBin(lhs=stop, op=BinOp.Sub, rhs=ExprConstant(value=1))
+            body = self.map_statements(sv_stmt.body) if sv_stmt.body is not None else []
+            return StmtFor(target=ExprRefLocal(name=sym.name),
+                           iter=ExprCall(func=ExprRefUnresolved(name="range"),
+                                         args=[first, stop, ExprConstant(value=k)]),
+                           body=body, orelse=[])
+
         except Exception as e:
             self.error_reporter.error(f"Error mapping for loop: {str(e)}")
             return None

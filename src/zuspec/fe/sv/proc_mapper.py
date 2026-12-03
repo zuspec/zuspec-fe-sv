@@ -54,7 +54,11 @@ the message:
   (it writes or reads component state or pins, or uses time; crossing
   methods and API-port calls are hand-off) is ``FW-E-EMIT-RUN``; ``fw_time`` or a
   waiting domain operation in a block, or a function it calls, is
-  ``FW-E-EMIT-TIME``.
+  ``FW-E-EMIT-TIME``. With ``lower_run`` as well, ``run()`` is lowered
+  (fw-hdl run-lowering-plan.md): its task block has ``lower`` set, and
+  only what is outside the lowered subset is ``FW-E-EMIT-RUN``, naming the
+  construct (``_run_subset``; code that does not map is an error here, not
+  ``FW-W-TASK-MAP``). ``tick(this[, n])`` is legal in it.
 
 Clock and reset domains are not set here: they come from the domains the
 written interfaces resolve to, which the caller knows.
@@ -67,9 +71,10 @@ from zuspec.ir.core.domain import DomainRef
 from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprHierarchical,
                                  ExprHierarchicalElem)
 from zuspec.ir.core.fields import SignalDirection
-from zuspec.ir.core.proc_block import (ApiImpl, ExprInReset, PortCall, ProcBlock, ProcKind,
-                                       SyncXingUse)
-from zuspec.ir.core.stmt import Arg, StmtAssign
+from zuspec.ir.core.data_type import Function
+from zuspec.ir.core.proc_block import (ApiImpl, ExprInReset, PortCall, ProcBlock, ProcConst,
+                                       ProcKind, SyncXingUse)
+from zuspec.ir.core.stmt import Arg, Arguments, StmtAssign
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.expr_mapper import ExprMapper
@@ -92,6 +97,16 @@ _DIR = {pyslang.ast.ArgumentDirection.In: SignalDirection.INPUT,
         pyslang.ast.ArgumentDirection.InOut: SignalDirection.INOUT}
 
 
+def _pkg_func(sub) -> bool:
+    """True if *sub* is a function declared in a package (not a class
+    method), outside fw_hdl_pkg."""
+    if sub is None or getattr(sub, "subroutineKind", None) != pyslang.ast.SubroutineKind.Function:
+        return False
+    parts = str(getattr(sub, "hierarchicalPath", "")).split("::")
+    return len(parts) == 2 and parts[0] != "fw_hdl_pkg" \
+        and sub.compilation.getPackage(parts[0]) is not None
+
+
 def _is_task(sub) -> bool:
     return getattr(sub, "subroutineKind", None) == pyslang.ast.SubroutineKind.Task
 
@@ -110,6 +125,27 @@ def _api_local(sym) -> bool:
     t = getattr(sym, "type", None)
     t = getattr(t, "canonicalType", t)
     return sym.kind == _SK.Variable and bool(getattr(t, "isInterface", False))
+
+
+def _api_class(sub) -> str:
+    """``pkg::cls`` of the API class that declares *sub* (parameters
+    dropped), or its class name alone outside a package."""
+    hp, out, depth = str(getattr(sub, "hierarchicalPath", "")), [], 0
+    for ch in hp:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    parts = [x.split("#")[0] for x in "".join(out).split("::")]
+    return "::".join(parts[:-1])
+
+
+# The API-port calls a lowered run() makes (run-lowering-plan.md P5): std's
+# blocking get and put, which lower to ready/valid pins of the component.
+LOWERED_PORT_CALLS = {("fw_hdl_std_pkg::fw_get_if", "get"),
+                      ("fw_hdl_std_pkg::fw_put_if", "put")}
 
 
 def _base(cls):
@@ -214,8 +250,10 @@ class _Scan:
         self.sig_reads: List[List[str]] = []    # read(); a select's whole base
         self.bad: List[str] = []
         self.time: List[str] = []
+        self.time_calls: List[tuple] = []    # (owner, name, call), as time
         self.xing: List[tuple] = []          # (path, method), first use first
         self.port_calls: List[tuple] = []    # (endpoint path, method), first first
+        self.port_api: Dict[tuple, str] = {}  # (endpoint path, method) -> API class
         self._alias: Dict[str, List[str]] = {}   # API local -> its endpoint
         self._seen: List[str] = []
 
@@ -265,6 +303,7 @@ class _Scan:
                 if ep is not None:
                     if (ep, name) not in self.port_calls:
                         self.port_calls.append((ep, name))
+                        self.port_api[(tuple(ep), name)] = _api_class(s)
                 elif owner in _XING and tc is not None:
                     p = _path(tc)
                     if p is not None and (p, name) not in self.xing:
@@ -287,6 +326,7 @@ class _Scan:
                         self.sig_reads.append(sp)
                 elif owner == "fw_time" or (owner == "fw_domain" and name in _DOMAIN_WAIT):
                     self.time.append(str(n.syntax).strip())
+                    self.time_calls.append((owner, name, n))
                 elif tc is None and owner in self.chain:
                     calls.append(name)
 
@@ -296,6 +336,35 @@ class _Scan:
             if f is not None and f.kind == _SK.Subroutine:
                 self.sub(f)
         return self
+
+
+def _run_subset(sc: _Scan) -> List[str]:
+    """What a ``run()`` to lower uses outside the lowered subset, by
+    construct (run-lowering-plan.md P0): a domain operation other than
+    ``tick(this[, n])`` and ``wait_reset_done(this)``, ``fw_time``, a call
+    through an API port (P5), a write that is not a path. The rest
+    (D1: no field a step or comb block writes; the statements and
+    expressions) zuspec-synth's run lowering checks on the IR. A call of
+    std's ``fw_get_if::get`` or ``fw_put_if::put`` through a port is in the
+    subset (P5: the port lowers to ready/valid pins)."""
+    out = []
+    for owner, name, call in sc.time_calls:
+        args = list(call.arguments)
+        a0 = args[0] if args else None
+        while a0 is not None and a0.kind == _EK.Conversion:
+            a0 = a0.operand
+        this = a0 is not None and str(getattr(a0, "syntax", "") or "").strip() == "this"
+        if owner == "fw_domain" and name in ("tick", "wait_reset_done") and this:
+            continue
+        out.append(f"'{str(call.syntax).strip()}'")
+    for p, m in sc.port_calls:
+        if (sc.port_api.get((tuple(p), m)), m) in LOWERED_PORT_CALLS:
+            continue
+        out.append(f"the call '{'.'.join(p)}.{m}()' through an API port (only std's "
+                   f"fw_get_if get and fw_put_if put are lowered)")
+    for b in sc.bad:
+        out.append(f"'{b}' (a write of a target that is not a path)")
+    return out
 
 
 def _uses(sc: _Scan) -> List[SyncXingUse]:
@@ -431,6 +500,10 @@ class _ProcExprMapper(ExprMapper):
                         f"the component or one of its interfaces")
                     return None
                 return ExprInReset(reset=DomainRef(kind="fw_reset_kind", target=tgt))
+        if _pkg_func(sub):
+            # A package function: a call by name, the function itself in
+            # the component's proc_funcs (ProcMapper.map).
+            o._fsubs.setdefault(name, sub)
         return super()._map_call(sv_expr)
 
 
@@ -506,17 +579,25 @@ class ProcMapper:
     def __init__(self, config: Optional[SVToZuspecConfig] = None,
                  reporter: Optional[ErrorReporter] = None,
                  fields: Optional[Dict[str, int]] = None,
-                 emit: bool = False, type_fn=None):
+                 emit: bool = False, type_fn=None, lower_run: bool = False):
         self.emit = emit
+        self.lower_run = lower_run
         self.config = config or SVToZuspecConfig()
         self.reporter = reporter or ErrorReporter()
         self._fields = fields
         self._em = _ProcExprMapper(self.config, self.reporter, self)
         self._sm = _ProcStmtMapper(self.config, self.reporter, self._em, self)
         self._sm.type_fn = type_fn
+        self._em.type_fn = type_fn          # casts
         self._writes: List[List[str]] = []
         self._aliases: Optional[Dict[str, List[str]]] = None   # task code: API locals
         self.api_impls: List[ApiImpl] = []   # set by map()
+        # The package functions and tables the blocks use (set by map()).
+        self.funcs: List[Function] = []
+        self.consts: List[ProcConst] = []
+        self._fsubs: Dict[str, object] = {}
+        self._params: Dict[str, object] = {}
+        self._em.on_param = lambda sym: self._params.setdefault(sym.name, sym)
 
     def _wrote(self, p: List[str]) -> None:
         if p not in self._writes:
@@ -527,9 +608,10 @@ class ProcMapper:
         body = self._sm.map_statements(sub.body) if sub.body is not None else []
         return body, self._writes
 
-    def _task(self, cls, sub):
+    def _task(self, cls, sub, strict: bool = False):
         """The body and arguments of task *sub* (see the module); an empty
-        body, with a warning, when its code does not map."""
+        body, with a warning, when its code does not map (``strict``: a
+        ``run()`` to lower, an error ``FW-E-EMIT-RUN`` naming the construct)."""
         rep = ErrorReporter()
         saved = (self._em.error_reporter, self._sm.error_reporter, self._writes)
         self._em.error_reporter = self._sm.error_reporter = rep
@@ -548,6 +630,11 @@ class ProcMapper:
         finally:
             self._em.error_reporter, self._sm.error_reporter, self._writes = saved
             self._aliases = None
+        if rep.has_errors() and strict:
+            self.reporter.error(
+                f"FW-E-EMIT-RUN: {cls.name}.{sub.name}: {rep.errors[0].message}: "
+                f"not lowered to RTL")
+            return [], []
         if rep.has_errors():
             self.reporter.warning(
                 f"FW-W-TASK-MAP: {cls.name}.{sub.name}: task code not mapped to IR "
@@ -557,6 +644,7 @@ class ProcMapper:
 
     def map(self, cls) -> List[ProcBlock]:
         """The process blocks of class *cls* (a pyslang ``ClassType``)."""
+        self._fsubs, self._params = {}, {}
         self._em.set_field_context(self._fields if self._fields is not None
                                    else field_index(cls))
         ifs = implemented(cls)
@@ -606,17 +694,24 @@ class ProcMapper:
             # A run() that only hands off (crossing methods and the
             # component's API ports; no state, pins or time) is dropped
             # from the RTL like other task code: it is the bridge's.
-            if self.emit and (sc.writes or sc.reads or sc.time or sc.bad
-                              or run is None or run.kind != _SK.Subroutine):
+            lower = self.emit and self.lower_run and run is not None \
+                and run.kind == _SK.Subroutine
+            if lower:
+                for what in _run_subset(sc):
+                    self.reporter.error(f"FW-E-EMIT-RUN: {cls.name}: run(): {what} is "
+                                        f"not lowered to RTL")
+            elif self.emit and (sc.writes or sc.reads or sc.time or sc.bad
+                                or run is None or run.kind != _SK.Subroutine):
                 self.reporter.error(
                     f"FW-E-EMIT-RUN: {cls.name}: implements fw_run_if; run() is "
                     f"not lowered to RTL")
             if run is not None and run.kind == _SK.Subroutine:
-                body, args = self._task(cls, run)
+                body, args = self._task(cls, run, strict=lower)
                 blocks.append(ProcBlock(name="run", kind=ProcKind.TASK, func="run",
                                         body=body, args=args,
                                         writes=sc.sig_writes, reads=sc.sig_reads,
-                                        xing_uses=_uses(sc), port_calls=_calls(sc)))
+                                        xing_uses=_uses(sc), port_calls=_calls(sc),
+                                        lower=bool(lower)))
                 reached = set(sc._seen)
         for t in _user_tasks(cls):
             if any(b.func == t.name for b in blocks):
@@ -645,7 +740,46 @@ class ProcMapper:
         self._write_multi(cls, blocks)
         if RESET_STATE_IF in ifs:
             self._reset_state(cls, blocks)
+        self._pkg_funcs()
         return blocks
+
+    def _pkg_funcs(self) -> None:
+        """Maps the package functions the blocks call (``_fsubs``), and
+        those they call, to ``self.funcs``; the tables any of them read
+        (``_params``) to ``self.consts``."""
+        self.funcs, done = [], set()
+        saved = (self._writes, self._aliases)
+        self._aliases = None
+        while len(done) < len(self._fsubs):
+            name, sub = next((n, f) for n, f in self._fsubs.items() if n not in done)
+            done.add(name)
+            self._writes = []
+            body = self._sm.map_statements(sub.body) if sub.body is not None else []
+            tf = self._sm.type_fn
+            args = []
+            for a in sub.arguments:
+                dt = tf(a.type) if tf is not None else None
+                if dt is None or a.direction != pyslang.ast.ArgumentDirection.In:
+                    self.reporter.error(f"function {name}: argument '{a.name}': only "
+                                        f"inputs of integral type")
+                args.append(Arg(arg=a.name, datatype=dt, direction=_DIR.get(a.direction)))
+            ret = tf(sub.returnType) if tf is not None else None
+            if ret is None:
+                self.reporter.error(f"function {name}: unsupported return type {sub.returnType}")
+            self.funcs.append(Function(name=name, args=Arguments(args=args), body=body,
+                                       returns=ret))
+        self._writes, self._aliases = saved
+        self.consts = []
+        tf = self._sm.type_fn
+        for name, sym in self._params.items():
+            t = sym.type
+            dt = tf(t.elementType) if tf is not None else None
+            if dt is None or not getattr(t.elementType, "isIntegral", False):
+                self.reporter.error(f"table {name}: unsupported element type {t.elementType}")
+                continue
+            self.consts.append(ProcConst(name=name, datatype=dt, left=t.range.left,
+                                         right=t.range.right,
+                                         values=[int(v.value) for v in sym.value.value]))
 
     def _write_multi(self, cls, blocks: List[ProcBlock]) -> None:
         """FW-E-WRITE-MULTI: a path (or a path and one under it) written by

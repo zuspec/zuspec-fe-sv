@@ -46,12 +46,18 @@ def sv_annotations(compilation, sym) -> List[Annotation]:
 def _syntax_annotations(sym) -> List[Annotation]:
     """Attributes read from a declaration's syntax: slang keeps none for a
     class declaration (``(* fw_api *) interface class ...``)."""
-    from zuspec.fe.sv.module_header import _items, _value
     syn = getattr(sym, "syntax", None)
     if syn is None or syn.kind.name != "ClassDeclaration":
         return []
+    return syntax_attributes(syn)
+
+
+def syntax_attributes(syn) -> List[Annotation]:
+    """The ``(* ... *)`` attributes of a syntax node (a declaration or a
+    statement) as IR annotations, string values as the string."""
+    from zuspec.fe.sv.module_header import _items, _value
     out = []
-    for inst in syn.attributes:
+    for inst in getattr(syn, "attributes", None) or []:
         for spec in _items(inst.specs):
             v = 1
             e = getattr(spec.value, "expr", None) if spec.value is not None else None
