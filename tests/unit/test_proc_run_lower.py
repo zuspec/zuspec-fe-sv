@@ -157,8 +157,10 @@ def test_std_get_put_ports_are_in_the_subset():
         (["req"], "get"), (["rsp"], "put")]
 
 
-def test_other_port_calls_are_named():
+def test_other_port_calls_are_left_to_synth():
+    # P6: a call through any API port is in the front subset; whether it
+    # lowers depends on the binding, which zuspec-synth checks.
     m = ProcMapper(type_fn=_type, fields={}, emit=True, lower_run=True)
-    m.map(class_from_typedef(_api_comp({"OTHER": "1"}), "__top", "API"))
-    errs = [e.message for e in m.reporter.get_errors()]
-    assert any("the call 'other.go()' through an API port (only std's" in e for e in errs), errs
+    (b,) = m.map(class_from_typedef(_api_comp({"OTHER": "1"}), "__top", "API"))
+    assert m.reporter.errors == [], m.reporter.report()
+    assert b.lower and (["other"], "go") in [(c.path, c.method) for c in b.port_calls]

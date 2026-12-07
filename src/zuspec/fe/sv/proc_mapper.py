@@ -90,7 +90,7 @@ RUN_IF = "fw_run_if"
 
 _MACRO = {"__fw_step_": ProcKind.STEP, "__fw_comb_": ProcKind.COMB}
 _DOMAIN_WAIT = ("tick", "wait_reset_done", "wait_assert")
-_XING = ("fw_to_sync", "fw_from_sync", "fw_sync_notify")
+_XING = ("fw_to_sync", "fw_from_sync", "fw_from_sync_held", "fw_sync_notify")
 _EP = ("fw_port", "fw_export", "fw_socket")
 _DIR = {pyslang.ast.ArgumentDirection.In: SignalDirection.INPUT,
         pyslang.ast.ArgumentDirection.Out: SignalDirection.OUTPUT,
@@ -140,12 +140,6 @@ def _api_class(sub) -> str:
             out.append(ch)
     parts = [x.split("#")[0] for x in "".join(out).split("::")]
     return "::".join(parts[:-1])
-
-
-# The API-port calls a lowered run() makes (run-lowering-plan.md P5): std's
-# blocking get and put, which lower to ready/valid pins of the component.
-LOWERED_PORT_CALLS = {("fw_hdl_std_pkg::fw_get_if", "get"),
-                      ("fw_hdl_std_pkg::fw_put_if", "put")}
 
 
 def _base(cls):
@@ -341,12 +335,14 @@ class _Scan:
 def _run_subset(sc: _Scan) -> List[str]:
     """What a ``run()`` to lower uses outside the lowered subset, by
     construct (run-lowering-plan.md P0): a domain operation other than
-    ``tick(this[, n])`` and ``wait_reset_done(this)``, ``fw_time``, a call
-    through an API port (P5), a write that is not a path. The rest
-    (D1: no field a step or comb block writes; the statements and
-    expressions) zuspec-synth's run lowering checks on the IR. A call of
-    std's ``fw_get_if::get`` or ``fw_put_if::put`` through a port is in the
-    subset (P5: the port lowers to ready/valid pins)."""
+    ``tick(this[, n])`` and ``wait_reset_done(this)``, ``fw_time``, a write
+    that is not a path. The rest (D1: no field a step or comb block writes;
+    the statements and expressions) zuspec-synth's run lowering checks on
+    the IR. A call through an API port is in the subset here: std's
+    ``fw_get_if::get`` and ``fw_put_if::put`` lower to ready/valid pins
+    (P5), and a call through a port bound to another component's export is
+    inlined by zuspec-synth (P6), which sees the bindings this class does
+    not; zuspec-synth names a call it cannot lower."""
     out = []
     for owner, name, call in sc.time_calls:
         args = list(call.arguments)
@@ -357,11 +353,6 @@ def _run_subset(sc: _Scan) -> List[str]:
         if owner == "fw_domain" and name in ("tick", "wait_reset_done") and this:
             continue
         out.append(f"'{str(call.syntax).strip()}'")
-    for p, m in sc.port_calls:
-        if (sc.port_api.get((tuple(p), m)), m) in LOWERED_PORT_CALLS:
-            continue
-        out.append(f"the call '{'.'.join(p)}.{m}()' through an API port (only std's "
-                   f"fw_get_if get and fw_put_if put are lowered)")
     for b in sc.bad:
         out.append(f"'{b}' (a write of a target that is not a path)")
     return out
