@@ -120,6 +120,21 @@ def _get_if(e) -> Optional[List[str]]:
     return _path(tc) if tc is not None else None
 
 
+def _receiver(e) -> Optional[str]:
+    """The receiver named in a method call's syntax (``desc`` of
+    ``desc.get(d)``), or None. Calls on an interface port carry no
+    ``thisClass``; the port is only in the syntax."""
+    left = getattr(getattr(e, "syntax", None), "left", None)
+    rcv = getattr(left, "left", None)
+    if rcv is None:
+        return None
+    # The identifier token's text: str(rcv) carries leading trivia (a
+    # comment on the line before the call).
+    tok = getattr(rcv, "identifier", None)
+    s = tok.valueText if tok is not None else str(rcv).strip()
+    return s if s.isidentifier() else None
+
+
 def _api_local(sym) -> bool:
     """True if *sym* is a local of an interface-class (API) type."""
     t = getattr(sym, "type", None)
@@ -429,6 +444,41 @@ class _ProcExprMapper(ExprMapper):
         super().__init__(config, reporter)
         self._owner = owner
 
+    def map_expression(self, sv_expr):
+        o = self._owner
+        if o._ifports and sv_expr is not None:
+            k = getattr(sv_expr, "kind", None)
+            if k == _EK.NamedValue and o._subst:
+                # G-form: an ``assign``ed variable or an initialized
+                # ``wire`` is its driver, substituted at each use.
+                drv = o._subst.get(str(sv_expr.symbol.hierarchicalPath))
+                if drv is not None:
+                    return self.map_expression(drv)
+            elif k in (_EK.MemberAccess, _EK.ElementSelect, _EK.RangeSelect) \
+                    and sv_expr.syntax is not None:
+                prev, self._hv_syntax = getattr(self, "_hv_syntax", None), sv_expr.syntax
+                try:
+                    return super().map_expression(sv_expr)
+                finally:
+                    self._hv_syntax = prev
+            elif k == _EK.HierarchicalValue:
+                # G-form channel state (``desc.has``, ``r.item``): a
+                # call with no arguments on the port's endpoint.
+                # A nested use (``r.item.data``) has no syntax of its own:
+                # the receiver then comes from the enclosing select.
+                syn = sv_expr.syntax if sv_expr.syntax is not None else getattr(self, "_hv_syntax", None)
+                rcv = str(syn).strip().split(".")[0].strip() if syn is not None else None
+                name = sv_expr.symbol.name
+                if rcv in o._ifports:
+                    if name not in o._ifports[rcv]:
+                        self.error_reporter.error(
+                            f"'{sv_expr.syntax}': '{name}' is not usable on port '{rcv}' "
+                            f"here (only {', '.join(sorted(o._ifports[rcv]))})")
+                        return None
+                    return ExprCall(func=ExprAttribute(value=ExprHierarchical(
+                        elements=[ExprHierarchicalElem(name=rcv)]), attr=name), args=[])
+        return super().map_expression(sv_expr)
+
     def _args(self, sv_expr):
         args = []
         for a in sv_expr.arguments:
@@ -445,6 +495,27 @@ class _ProcExprMapper(ExprMapper):
         name = getattr(sub, "name", "")
         tc = getattr(sv_expr, "thisClass", None)
         o = self._owner
+        if o._aliases is not None and tc is None and o._ifports:
+            # A module's call on an interface port (``desc.get(d)``): the
+            # receiver is the port named in the call's syntax
+            # (module_mapper: an rv_if port is a std get/put endpoint).
+            rcv = _receiver(sv_expr)
+            if rcv in o._ifports:
+                if name not in o._ifports[rcv]:
+                    self.error_reporter.error(
+                        f"'{sv_expr.syntax}': '{name}' is not a method of port '{rcv}' "
+                        f"here (only {', '.join(sorted(o._ifports[rcv]))})")
+                    return None
+                args = self._args(sv_expr)
+                if args is None:
+                    return None
+                call = ExprCall(func=ExprAttribute(value=ExprHierarchical(
+                    elements=[ExprHierarchicalElem(name=rcv)]), attr=name), args=args)
+                return ExprAwait(value=call) if _is_task(sub) else call
+            if rcv is None and tc is None and getattr(sub, "subroutineKind", None) \
+                    == pyslang.ast.SubroutineKind.Function and not _pkg_func(sub):
+                # A module's own function: to proc_funcs, as a package's.
+                o._fsubs.setdefault(name, sub)
         if o._aliases is not None:
             # Task code: a call through an API port, on the endpoint.
             ep = None
@@ -534,7 +605,11 @@ class _ProcStmtMapper(StmtMapper):
         p = _path(sv_expr.left)
         if p is not None:
             self._owner._wrote(p)
-        return super()._map_assignment(sv_expr)
+        r = super()._map_assignment(sv_expr)
+        if r is not None and self._owner._ifports and getattr(sv_expr, "isNonBlocking", False):
+            # G-form: ``x <= v`` takes effect after the cycle's actions.
+            r.pragmas["nonblocking"] = True
+        return r
 
     def _map_incdec(self, sv_expr):
         p = _path(sv_expr.operand)
@@ -582,6 +657,12 @@ class ProcMapper:
         self._em.type_fn = type_fn          # casts
         self._writes: List[List[str]] = []
         self._aliases: Optional[Dict[str, List[str]]] = None   # task code: API locals
+        # A module's interface ports: name -> the methods callable on it
+        # (set by module_mapper.ModuleMapper).
+        self._ifports: Dict[str, frozenset] = {}
+        # G-form: hierarchical path of an assign-driven variable or an
+        # initialized wire -> its slang driver expression (module_mapper).
+        self._subst: Dict[str, object] = {}
         self.api_impls: List[ApiImpl] = []   # set by map()
         # The package functions and tables the blocks use (set by map()).
         self.funcs: List[Function] = []

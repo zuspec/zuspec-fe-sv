@@ -30,6 +30,8 @@ from zuspec.ir.core.expr import (
     ExprReplicate,
     ExprPartSelect,
     ExprRefParam,
+    ExprStructField,
+    ExprStructLiteral,
 )
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.config import SVToZuspecConfig
@@ -94,6 +96,8 @@ class ExprMapper:
                 return self._map_unary_op(sv_expr)
             elif expr_kind == pyslang.ast.ExpressionKind.IntegerLiteral:
                 return self._map_integer_literal(sv_expr)
+            elif expr_kind == pyslang.ast.ExpressionKind.UnbasedUnsizedIntegerLiteral:
+                return self._map_unbased_literal(sv_expr)
             elif expr_kind == pyslang.ast.ExpressionKind.StringLiteral:
                 return self._map_string_literal(sv_expr)
             elif expr_kind == pyslang.ast.ExpressionKind.NamedValue:
@@ -116,6 +120,8 @@ class ExprMapper:
                 return self._map_replication(sv_expr)
             elif expr_kind == pyslang.ast.ExpressionKind.RangeSelect:
                 return self._map_range_select(sv_expr)
+            elif expr_kind == pyslang.ast.ExpressionKind.StructuredAssignmentPattern:
+                return self._map_struct_pattern(sv_expr)
             else:
                 self.error_reporter.error(f"Unsupported expression kind: {expr_kind}")
                 return None
@@ -251,6 +257,9 @@ class ExprMapper:
             if operand is None:
                 return None
             
+            if isinstance(zuspec_op, tuple):         # an inverted reduction
+                return ExprUnary(op=UnaryOp.Not,
+                                 operand=ExprUnary(op=zuspec_op[1], operand=operand))
             return ExprUnary(op=zuspec_op, operand=operand)
             
         except Exception as e:
@@ -264,7 +273,18 @@ class ExprMapper:
             'UnaryOperator.LogicalNot': UnaryOp.Not,
             'UnaryOperator.Plus': UnaryOp.UAdd,
             'UnaryOperator.Minus': UnaryOp.USub,
+            'UnaryOperator.BitwiseAnd': UnaryOp.AndReduce,
+            'UnaryOperator.BitwiseOr': UnaryOp.OrReduce,
+            'UnaryOperator.BitwiseXor': UnaryOp.XorReduce,
         }
+        # ~&x, ~|x, ~^x (and ^~x): the reduction, inverted.
+        inv = {
+            'UnaryOperator.BitwiseNand': UnaryOp.AndReduce,
+            'UnaryOperator.BitwiseNor': UnaryOp.OrReduce,
+            'UnaryOperator.BitwiseXnor': UnaryOp.XorReduce,
+        }
+        if op_str in inv:
+            return ('inv', inv[op_str])
         
         if op_str not in op_map:
             self.error_reporter.error(f"Unsupported unary operator: {op_str}")
@@ -272,6 +292,16 @@ class ExprMapper:
         
         return op_map[op_str]
     
+    def _map_unbased_literal(self, sv_expr) -> Optional[ExprConstant]:
+        """``'0`` / ``'1``: every bit of the context's width zero or one.
+        ``'x`` / ``'z`` are not synthesizable values here."""
+        w = sv_expr.type.bitWidth
+        v = str(sv_expr.literalValue)
+        if v not in ("0", "1"):
+            self.error_reporter.error(f"Unsupported unbased literal '{v}")
+            return None
+        return ExprConstant(value=((1 << w) - 1) if v == "1" else 0, width=w)
+
     def _map_integer_literal(self, sv_expr) -> Optional[ExprConstant]:
         """Map integer literal."""
         try:
@@ -320,6 +350,27 @@ class ExprMapper:
             self.error_reporter.error(f"Error mapping named value: {str(e)}")
             return None
     
+    def _map_struct_pattern(self, sv_expr) -> Optional[ExprStructLiteral]:
+        """``'{a: x, b: y}`` (and ``default: v``) as a struct literal; the
+        struct type is the expression's (from its context)."""
+        if list(getattr(sv_expr, 'typeSetters', [])) or list(getattr(sv_expr, 'indexSetters', [])):
+            self.error_reporter.error(f"'{sv_expr.syntax}': only member and default "
+                                      f"keys in a struct literal")
+            return None
+        fields = []
+        for ms in sv_expr.memberSetters:
+            v = self.map_expression(ms.expr)
+            if v is None:
+                return None
+            fields.append(ExprStructField(name=ms.member.name, value=v))
+        dflt = None
+        ds = getattr(sv_expr, 'defaultSetter', None)
+        if ds is not None:
+            dflt = self.map_expression(ds)
+            if dflt is None:
+                return None
+        return ExprStructLiteral(fields=fields, default=dflt)
+
     def _map_concatenation(self, sv_expr) -> Optional[ExprConcat]:
         """``{a, b, ...}``, the first operand most significant."""
         values = [self.map_expression(o) for o in sv_expr.operands]
