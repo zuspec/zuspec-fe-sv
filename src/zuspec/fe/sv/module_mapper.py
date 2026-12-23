@@ -53,13 +53,13 @@ from types import SimpleNamespace
 import pyslang
 
 from zuspec.ir.core.base import Loc
-from zuspec.ir.core.data_type import DataTypeComponent
+from zuspec.ir.core.data_type import DataTypeArray, DataTypeComponent
 from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCall, ExprConstant,
-                                 ExprHierarchical, ExprRefLocal, ExprUnary, BinOp, UnaryOp,
+                                 ExprHierarchical, ExprRefLocal, ExprRefUnresolved, ExprUnary, BinOp, UnaryOp,
                                  ExprBool, BoolOp)
 from zuspec.ir.core.protocol_hub import ApiEndpoint
 from zuspec.ir.core.proc_block import PortCall, ProcBlock, ProcKind
-from zuspec.ir.core.stmt import StmtIf, StmtWhile
+from zuspec.ir.core.stmt import StmtAnnAssign, StmtIf, StmtWhile
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.proc_mapper import ProcMapper
@@ -135,11 +135,31 @@ class ModuleMapper:
             self._err(where, e.message, Loc(e.file_path, e.line, e.column)
                       if e.line is not None else None)
 
-    def _state_decls(self, pm, state) -> list:
+    def _array(self, pm, v) -> Optional[StmtAnnAssign]:
+        """``T mem [N]`` of a G-form module: a ``DataTypeArray`` of its element type."""
+        t = v.type.canonicalType
+        lo, hi = sorted((t.range.left, t.range.right))
+        if lo != 0 or v.initializer is not None:
+            pm._sm.error_reporter.error(
+                f"array '{v.name}': " + ("its indices do not start at 0" if lo else
+                                         "an initial value is not supported"))
+            return None
+        inner = type(t.elementType.canonicalType).__name__.endswith("UnpackedArrayType")
+        item = None if inner else self.type_fn(t.elementType)
+        if item is None:
+            pm._sm.error_reporter.error(f"Unsupported element type of array {v.name}: {t.elementType}")
+            return None
+        return StmtAnnAssign(target=ExprRefLocal(name=v.name), annotation=ExprRefUnresolved(name=""),
+                             value=None, ir_type=DataTypeArray(element_type=item, size=hi + 1))
+
+    def _state_decls(self, pm, state, arrays: bool = False) -> list:
         """The module's variables as declarations."""
         decls = []
         for v in state:
-            d = pm._sm._map_var_decl(SimpleNamespace(symbol=v))
+            if arrays and type(v.type.canonicalType).__name__ == "FixedSizeUnpackedArrayType":
+                d = self._array(pm, v)
+            else:
+                d = pm._sm._map_var_decl(SimpleNamespace(symbol=v))
             if d is not None:
                 self._locs.fill(d, self._locs.at(v.location))
                 decls.append(d)
@@ -311,7 +331,7 @@ class ModuleMapper:
         pm._aliases, pm._ifports, pm._subst = {}, dict(ifports), subst
         decls, reset, body = [], [], []
         try:
-            decls = self._state_decls(pm, state)
+            decls = self._state_decls(pm, state, arrays=True)
             if reset_s is not None:
                 reset = pm._sm.map_statements([reset_s])
             for a in _flat(acts):

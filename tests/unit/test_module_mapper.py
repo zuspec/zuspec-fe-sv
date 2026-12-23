@@ -448,3 +448,17 @@ def test_gform_wire_keeps_width_and_sign(wire, expr, cast):
         assert isinstance(v, ExprCast)
         assert (v.target_type.bits, bool(v.target_type.signed)) == cast
         assert v.loc is not None
+
+
+@pytest.mark.parametrize("dim, size", [("[6]", 6), ("[0:3]", 4), ("[7:0]", 8), ("[1:4]", None), ("[2][3]", None)])
+def test_gform_array(dim, size):
+    from zuspec.ir.core.data_type import DataTypeArray
+    src = WIRES.replace("wire W = E;", f"bit [7:0] mem {dim};").replace("USE", "x")
+    assert dim in src
+    comp, errs = _gmap(_wrap(src))
+    if size is None:
+        assert comp is None and errs
+        return
+    assert errs == []
+    (d,) = [s.ir_type for s in comp.proc_blocks[0].body if getattr(getattr(s, "target", None), "name", "") == "mem"]
+    assert isinstance(d, DataTypeArray) and d.size == size and d.element_type.bits == 8
