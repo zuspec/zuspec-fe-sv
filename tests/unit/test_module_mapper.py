@@ -315,3 +315,79 @@ def test_unsupported_construct_names_its_line():
     e = mm.reporter.errors[0]
     assert (e.file_path, e.line, e.column) == _at(src, "{<<{x}}")
     assert "m.sv:%d:" % e.line in str(e)
+
+
+FUNCS = '''
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  localparam logic [7:0] TAB [2] = '{8'd3, 8'd5};
+  function automatic logic [7:0] one(logic [7:0] v); return v + 8'd1; endfunction
+  function automatic logic [7:0] two(logic [7:0] v, logic k);
+    logic [7:0] t;
+    t = one(v);
+    return one(t) + TAB[k];
+  endfunction
+  always begin
+    desc_t d;
+    desc.get(d);
+    out.put(two(d.a, d.n[0]));
+  end
+endmodule
+'''
+
+
+def test_pform_functions():
+    src = _wrap(FUNCS)
+    comp, errs = _map(src)
+    assert errs == []
+    assert [f.name for f in comp.proc_funcs] == ["two", "one"]
+    assert [a.arg for a in comp.proc_funcs[0].args.args] == ["v", "k"]
+    assert _pos(comp.proc_funcs[1]) == _at(src, "one(logic")
+    assert all(n.loc is not None for f in comp.proc_funcs for n in _nodes(f.body))
+    assert [(c.name, c.values) for c in comp.proc_consts] == [("TAB", [3, 5])]
+
+
+def test_pform_function_error_names_its_line():
+    src = _wrap(FUNCS.replace("t = one(v);", "t = {<<{v}};"))
+    c, inst = _compile(src)
+    mm = ModuleMapper(_type_fn)
+    assert mm.map(inst) is None
+    e = mm.reporter.errors[0]
+    assert (e.file_path, e.line, e.column) == _at(src, "{<<{v}}")
+
+
+@pytest.mark.parametrize("old, new, at, text", [
+    ("x = d.a;", "do x = x + 8'd1; while (x < d.a);", "do x", "do .. while"),
+    ("logic [7:0] x;", "automatic logic [7:0] x = 8'd7;", "x = 8'd7", "'x' is automatic"),
+    # 0 again in each pass, not the value of the last one.
+    ("logic [7:0] x;", "logic [7:0] x; automatic int k;", "k;", "'k' is automatic"),
+    ("x = d.a;", "begin static int k = 3; x = 8'(k); k++; end", "k = 3", "'k' is static"),
+])
+def test_misread_forms_are_refused(old, new, at, text):
+    src = _wrap(GOOD.replace(old, new))
+    c, inst = _compile(src)
+    mm = ModuleMapper(_type_fn)
+    assert mm.map(inst) is None
+    (e,) = mm.reporter.errors
+    assert text in e.message
+    assert (e.file_path, e.line, e.column) == _at(src, at)
+
+
+def test_locals_with_an_initial_value():
+    """Static at the top: set once, before the loop. Automatic further in:
+    set where it stands."""
+    src = _wrap(GOOD.replace("logic [7:0] x;", "static logic [7:0] x = 8'd7;")
+                .replace("x = d.a;", "begin automatic int k = 3; x = 8'(k); end"))
+    comp, errs = _map(src)
+    assert errs == []
+    body = comp.proc_blocks[0].body
+    assert body[1].value is not None and isinstance(body[-1], StmtWhile)
+    assert any(getattr(getattr(n, "target", None), "name", "") == "k"
+               for n in _nodes(body[-1].body))
+
+
+def test_two_functions_with_one_name_are_refused():
+    pkg = "package p2; function automatic logic [7:0] one(logic [7:0] v); return v; endfunction endpackage\n"
+    comp, errs = _map(pkg + _wrap(FUNCS.replace("t = one(v);", "t = p2::one(v);")))
+    assert comp is None
+    assert any("two functions with the name 'one'" in e for e in errs)

@@ -512,10 +512,6 @@ class _ProcExprMapper(ExprMapper):
                 call = ExprCall(func=ExprAttribute(value=ExprHierarchical(
                     elements=[ExprHierarchicalElem(name=rcv)]), attr=name), args=args)
                 return ExprAwait(value=call) if _is_task(sub) else call
-            if rcv is None and tc is None and getattr(sub, "subroutineKind", None) \
-                    == pyslang.ast.SubroutineKind.Function and not _pkg_func(sub):
-                # A module's own function: to proc_funcs, as a package's.
-                o._fsubs.setdefault(name, sub)
         if o._aliases is not None:
             # Task code: a call through an API port, on the endpoint.
             ep = None
@@ -562,10 +558,15 @@ class _ProcExprMapper(ExprMapper):
                         f"the component or one of its interfaces")
                     return None
                 return ExprInReset(reset=DomainRef(kind="fw_reset_kind", target=tgt))
-        if _pkg_func(sub):
-            # A package function: a call by name, the function itself in
-            # the component's proc_funcs (ProcMapper.map).
-            o._fsubs.setdefault(name, sub)
+        if _pkg_func(sub) or o._ifports and tc is None and _receiver(sv_expr) is None \
+                and getattr(sub, "subroutineKind", None) == pyslang.ast.SubroutineKind.Function:
+            # A package function, or a module's own: a call by name, the
+            # function itself in the component's proc_funcs (ProcMapper.map).
+            known = o._fsubs.setdefault(name, sub)
+            if str(known.hierarchicalPath) != str(sub.hierarchicalPath):
+                self.error_reporter.error(f"two functions with the name '{name}': "
+                                          f"{known.hierarchicalPath}, {sub.hierarchicalPath}")
+                return None
         return super()._map_call(sv_expr)
 
 

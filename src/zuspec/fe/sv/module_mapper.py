@@ -212,17 +212,19 @@ class ModuleMapper:
         if len(always) != 1:
             self._err(mod, f"{len(always)} always blocks (a P-form module has one)")
             return None
-        blk = self._run(mod, always[0], ifports, state)
+        blk, funcs, consts = self._run(mod, always[0], ifports, state)
         if blk is None:
             return None
         return DataTypeComponent(name=name or mod, super=None, fields=[],
-                                 api_endpoints=eps, proc_blocks=[blk])
+                                 api_endpoints=eps, proc_blocks=[blk],
+                                 proc_funcs=funcs, proc_consts=consts)
 
-    def _run(self, mod: str, pb, ifports, state=()) -> Optional[ProcBlock]:
+    def _run(self, mod: str, pb, ifports, state=()):
+        """The process (None after an error), and the functions and tables it uses."""
         s = pb.body
         if s.kind == _STK.Timed:
             self._err(mod, "a timed always (@...): a P-form process waits only in get/put")
-            return None
+            return None, [], []
         stmts = [s]
         if s.kind == _STK.Block:
             s = s.body
@@ -238,21 +240,32 @@ class ModuleMapper:
         pm._aliases, pm._ifports = {}, dict(ifports)
         try:
             decls = self._state_decls(pm, state)
+            for d in stmts[:n]:
+                # Declared before the loop below: right for a static local only.
+                if d.symbol.lifetime == pyslang.ast.VariableLifetime.Automatic:
+                    rep.error(f"local '{d.symbol.name}' is automatic at the top of the always "
+                              f"block, so it is new in each pass: make it static, and assign "
+                              f"its first value in a statement")
+                    self._locs.fill_errors(rep.errors, self._locs.at(d.sourceRange.start))
+            pm._sm.static_init = True
             decls += pm._sm.map_statements(stmts[:n])
+            pm._sm.static_init = False
             loop = pm._sm.map_statements(stmts[n:])
+            pm._pkg_funcs()
         except Exception as e:      # an unmapped construct
             rep.error(str(e))
         self._errs(f"{mod}: always", rep.errors, pb)
         if rep.has_errors():
-            return None
+            return None, [], []
         body = decls + [StmtWhile(test=ExprConstant(value=True), body=loop, orelse=[])]
         loc = self._locs.at(pb.location)
         self._locs.fill(body, loc)
         calls: List[PortCall] = []
         _calls(body, calls)
         calls = [c for c in calls if c.path[0] in ifports]
-        return ProcBlock(name="run", kind=ProcKind.TASK, func="run", body=body, args=[], loc=loc,
-                         writes=[], reads=[], xing_uses=[], port_calls=calls, lower=True)
+        blk = ProcBlock(name="run", kind=ProcKind.TASK, func="run", body=body, args=[], loc=loc,
+                        writes=[], reads=[], xing_uses=[], port_calls=calls, lower=True)
+        return blk, pm.funcs, pm.consts
 
     # -- G-form ---------------------------------------------------------
 

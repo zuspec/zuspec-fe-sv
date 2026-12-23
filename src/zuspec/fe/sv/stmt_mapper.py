@@ -68,6 +68,10 @@ class StmtMapper:
         #: Maps a local's slang type to an IR type (set by the class mapper).
         self.type_fn = None
     
+    #: Whether the statements being mapped run once only, so that a static
+    #: local's initial value is an assignment where it is declared.
+    static_init = False
+
     def map_statement(self, sv_stmt) -> Optional[Stmt]:
         """Map a SystemVerilog statement to Zuspec IR.
 
@@ -120,9 +124,15 @@ class StmtMapper:
             elif stmt_kind == pyslang.ast.StatementKind.ForLoop:
                 return self._map_for_loop(sv_stmt)
             
-            # While/do-while loop
-            elif stmt_kind in (pyslang.ast.StatementKind.WhileLoop, pyslang.ast.StatementKind.DoWhileLoop):
+            # While loop
+            elif stmt_kind == pyslang.ast.StatementKind.WhileLoop:
                 return self._map_while_loop(sv_stmt)
+
+            # The IR's loops test before the body
+            elif stmt_kind == pyslang.ast.StatementKind.DoWhileLoop:
+                self.error_reporter.error("'do .. while' is not supported: write the body "
+                                          "once before a 'while' loop")
+                return None
 
             # Forever loop
             elif stmt_kind == pyslang.ast.StatementKind.ForeverLoop:
@@ -146,6 +156,13 @@ class StmtMapper:
 
             # Local variable declaration
             elif stmt_kind == pyslang.ast.StatementKind.VariableDeclaration:
+                sym = sv_stmt.symbol
+                if sym.initializer is not None and not self.static_init \
+                        and sym.lifetime == pyslang.ast.VariableLifetime.Static:
+                    self.error_reporter.error(
+                        f"local '{sym.name}' is static with an initial value, which it gets "
+                        f"once only: make it automatic")
+                    return None
                 return self._map_var_decl(sv_stmt)
 
             else:
