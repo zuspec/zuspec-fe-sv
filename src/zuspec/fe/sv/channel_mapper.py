@@ -13,6 +13,12 @@ channel and how much it holds:
 - an end at the pins is found from the ``assign``s between the ``rv_if``'s
   ``valid``, ``ready`` and ``data`` and the top's ports, each a plain name.
 
+The top may be made of levels: modules that only hold and connect other
+instances, to any depth, in instance arrays and generate blocks too. A level
+leaves no trace in the result but the names: an instance or channel in it is
+named by its path from the top (``ch[1].rd.cmd``), and a channel's end is the
+engine that uses it, however many interface ports it is passed through.
+
 ``rv_if`` and ``rv_slot`` are library primitives: they are known by name, and
 their bodies are not looked at. An end that is not one of these is refused,
 with its source position, rather than given a capacity that is a guess."""
@@ -31,13 +37,18 @@ _ROLES = ("valid", "ready", "data")
 #: What a module that only wraps a slot may have in it.
 _PASSIVE = (_SK.Instance, _SK.Port, _SK.InterfacePort, _SK.Net, _SK.Variable, _SK.Parameter,
             _SK.TypeParameter, _SK.TypeAlias, _SK.ExplicitImport, _SK.WildcardImport)
+#: Scopes in a module whose members are the module's own.
+_GROUPS = (_SK.InstanceArray, _SK.GenerateBlock, _SK.GenerateBlockArray)
+#: What a level may have in it: nothing that does something.
+_LEVEL = _PASSIVE + (_SK.Genvar, _SK.TransparentMember, _SK.Subroutine, _SK.EmptyMember,
+                     _SK.ElabSystemTask)
 
 
 class _Net:
     """One ``rv_if`` instance and what is connected to it."""
 
-    def __init__(self, sym):
-        self.sym, self.name = sym, sym.name
+    def __init__(self, sym, name):
+        self.sym, self.name = sym, name
         par = {m.name: m for m in sym.body}
         self.params: Dict[str, Optional[int]] = {
             n: _int(par.get(n)) for n in ("BUF", "PUT_TASK", "GET_TASK")}
@@ -57,6 +68,34 @@ def _int(p) -> Optional[int]:
         return None
 
 
+def _members(scope):
+    """The members of a module, those of its generate blocks and instance
+    arrays among them."""
+    for m in scope:
+        if m.kind not in _GROUPS:
+            yield m
+        elif not getattr(m, "isUninstantiated", False):
+            yield from _members(m)
+
+
+def _insts(inst) -> list:
+    return [m for m in _members(inst.body) if m.kind == _SK.Instance]
+
+
+def _has_channels(inst) -> bool:
+    """Is there an interface port or an ``rv_if`` at or in *inst*?"""
+    return (any(p.kind == _SK.InterfacePort for p in inst.body)
+            or any(m.definition.name == RV_IF or _has_channels(m) for m in _insts(inst)))
+
+
+def _plain(e):
+    """*e* without conversions that keep the bits, as logic to bit and back."""
+    while e.kind == pyslang.ast.ExpressionKind.Conversion \
+            and e.type.bitWidth == e.operand.type.bitWidth:
+        e = e.operand
+    return e
+
+
 def _is_slot(inst) -> bool:
     if inst.definition.name == RV_SLOT:
         return True
@@ -68,26 +107,35 @@ def _is_slot(inst) -> bool:
 class ChannelMapper:
     """Maps the channels of a top instance.
 
-    ``type_fn`` maps a slang type to an IR type, as in ``ModuleMapper``."""
+    ``type_fn`` maps a slang type to an IR type, as in ``ModuleMapper``.
+    After ``map``, ``instances`` has the instance symbol of each engine by the
+    name that ``ChannelEnd.inst`` gives it."""
 
     def __init__(self, type_fn: Callable, reporter: Optional[ErrorReporter] = None):
         self.type_fn = type_fn
         self.reporter = reporter or ErrorReporter()
+        self.instances: Dict[str, object] = {}
 
     def _err(self, sym, msg: str) -> None:
         loc = self._locs.at(sym.location)
         at = dict(file_path=loc.file, line=loc.line, column=loc.pos) if loc else {}
-        self.reporter.error(f"{self._top}.{sym.name}: {msg}", **at)
+        self.reporter.error(f"{self._top}.{self._name(sym)}: {msg}", **at)
+
+    def _name(self, sym) -> str:
+        """The path of *sym* from the top."""
+        return sym.hierarchicalPath[len(self._path) + 1:]
 
     def map(self, top) -> Optional[List[ItemChannel]]:
         """The channels of *top* (a slang ``InstanceSymbol``) in the order of
         their declaration; None, with errors in ``reporter``, if one of them
         cannot be mapped."""
-        self._top = top.definition.name
+        self._top, self._path = top.definition.name, top.hierarchicalPath
+        self.instances = {}
         self._locs = SourceLoc(top.body.compilation.sourceManager)
         n = len(self.reporter.errors)
-        nets = self._nets(top)
-        slots = self._ends(top, nets)
+        nets, parts = {}, []
+        self._walk(top, nets, parts)
+        slots = self._ends(parts, nets)
         self._pins(top, nets)
         out = [self._chan(net, nets, slots) for net in nets.values()
                if not any(e[2] for e in net.ends["prod"])]
@@ -100,26 +148,51 @@ class ChannelMapper:
             return None
         return [ch[0] for ch in out]
 
-    def _nets(self, top) -> Dict[str, _Net]:
-        nets = {}
-        for m in top.body:
-            if m.kind == _SK.Instance and m.definition.name == RV_IF:
-                net = nets[m.name] = _Net(m)
+    def _walk(self, inst, nets: Dict[str, _Net], parts: list) -> None:
+        """Adds the ``rv_if``s in *inst* to *nets* by name, and the engines and
+        slots to *parts*, in the order of their declaration, through all levels."""
+        for m in _insts(inst):
+            if m.definition.name == RV_IF:
+                net = nets[self._name(m)] = _Net(m, self._name(m))
                 miss = [p for p, v in net.params.items() if v is None]
                 if miss or net.item is None:
                     self._err(m, f"an {RV_IF} without {', '.join(miss or ['T'])}: how much "
                               "the channel holds, or of what, is not known")
-            elif m.kind in (_SK.InstanceArray, _SK.GenerateBlock, _SK.GenerateBlockArray):
-                self._err(m, "an instance array or a generate block in a top")
-        return nets
+            elif _is_slot(m) or not _insts(m):
+                parts.append(m)
+            elif _has_channels(m) and self._is_level(m):
+                self._walk(m, nets, parts)
 
-    def _ends(self, top, nets) -> Dict[str, str]:
+    def _is_level(self, inst) -> bool:
+        """Does *inst*, which has instances inside, only connect them? If not,
+        that is an error: what it does itself would be lost."""
+        for m in _members(inst.body):
+            if m.kind not in _LEVEL or getattr(m, "initializer", None) is not None \
+                    and m.kind in (_SK.Net, _SK.Variable):
+                self._err(inst, "neither an engine nor a slot: it has instances inside, and "
+                          f"does something itself{self._line(m)}")
+                return False
+            if m.kind != _SK.Instance:
+                continue
+            for p in m.body:
+                pc = m.getPortConnection(p) if p.kind == _SK.Port else None
+                e = pc.expression if pc is not None else None
+                if e is not None and p.direction == pyslang.ast.ArgumentDirection.In \
+                        and getattr(_plain(e), "symbol", None) is None:
+                    # such as another reset than the rest of the design has
+                    self._err(m, f"port {p.name} is not connected to a plain name")
+                    return False
+        return True
+
+    def _line(self, sym) -> str:
+        loc = self._locs.at(sym.location)
+        return f" in line {loc.line}" if loc else ""
+
+    def _ends(self, parts, nets) -> Dict[str, str]:
         """Records the instances at each net's ends. Returns, for each slot
         between two nets, the net it takes from -> the net it feeds."""
         links = {}
-        for m in top.body:
-            if m.kind != _SK.Instance or m.definition.name == RV_IF:
-                continue
+        for m in parts:
             slot = _is_slot(m)
             at = {}
             for p in m.body:
@@ -128,15 +201,16 @@ class ChannelMapper:
                 pc = m.getPortConnection(p)
                 ic = getattr(pc, "ifaceConn", None) if pc is not None else None
                 ch = ic[0] if isinstance(ic, tuple) else ic
-                net = nets.get(getattr(ch, "name", None))
+                # slang gives the instance itself, behind the ports of all levels
+                net = nets.get(self._name(ch)) if ch is not None else None
                 if net is None or p.modport not in RV_MODPORTS:
                     self._err(m, f"port {p.name} is not the prod or cons of an {RV_IF} "
-                              "of this top")
+                              "in this top")
                     continue
                 net.ends[p.modport].append((m, p.name, slot))
                 at[p.modport] = net
-            if at and not slot and any(s.kind == _SK.Instance for s in m.body):
-                self._err(m, "neither an engine nor a slot: it has instances inside")
+            if at and not slot:
+                self.instances[self._name(m)] = m
             if slot and len(at) == 2:
                 links[at["cons"].name] = at["prod"].name
         return links
@@ -148,13 +222,9 @@ class ChannelMapper:
         roles = {f"{n.sym.hierarchicalPath}.{r}": (n, r) for n in nets.values() for r in _ROLES}
 
         def path(e):
-            # logic to bit and back: the same bits
-            while e.kind == pyslang.ast.ExpressionKind.Conversion \
-                    and e.type.bitWidth == e.operand.type.bitWidth:
-                e = e.operand
-            return str(getattr(getattr(e, "symbol", None), "hierarchicalPath", None))
+            return str(getattr(getattr(_plain(e), "symbol", None), "hierarchicalPath", None))
 
-        for m in top.body:
+        for m in _members(top.body):
             if m.kind != _SK.ContinuousAssign:
                 continue
             lhs, rhs = path(m.assignment.left), path(m.assignment.right)
@@ -170,11 +240,11 @@ class ChannelMapper:
         got = net.ends[side]
         if len(got) > 1:
             self._err(net.sym, f"{len(got)} {word}s: "
-                      + ", ".join(f"{m.name}.{p}" for m, p, _ in got))
+                      + ", ".join(f"{self._name(m)}.{p}" for m, p, _ in got))
             return None
         pins = {r: net.pins[r] for r in _ROLES if net.pin_side.get(r) == side}
         if got and pins:
-            self._err(net.sym, f"both {got[0][0].name}.{got[0][1]} and pins are its {word}")
+            self._err(net.sym, f"both {self._name(got[0][0])}.{got[0][1]} and pins are its {word}")
             return None
         if not got and len(pins) != len(_ROLES):
             miss = [r for r in _ROLES if r not in pins]
@@ -190,7 +260,7 @@ class ChannelMapper:
                       + ("an engine" if engine else "a slot" if got else "at the pins"))
             return None
         if got:
-            return ChannelEnd(inst=got[0][0].name, port=got[0][1])
+            return ChannelEnd(inst=self._name(got[0][0]), port=got[0][1])
         return ChannelEnd(pins=pins)
 
     def _chan(self, first: _Net, nets, slots):

@@ -26,9 +26,20 @@ endmodule
 module src (input logic clk, input logic rst, rv_if.prod y);
   always_ff @(posedge clk) begin end
 endmodule
-module deep (input logic clk, input logic rst, rv_if.cons x);
-  rv_if #(byte) z (clk, rst);
-  eng e (.clk, .rst, .x(x), .y(z));
+module one (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);
+  eng e (.*);
+endmodule
+module deep (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);
+  rv_if #(.T(byte), .BUF(3)) z (clk, rst);
+  one a (.clk, .rst, .x(x), .y(z));
+  eng b (.clk, .rst, .x(z), .y(y));
+endmodule
+module busy (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);
+  eng e (.*);
+  logic n; always_ff @(posedge clk) n <= x.valid;
+endmodule
+module gated (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);
+  eng e (.clk, .rst(rst | x.valid), .x(x), .y(y));
 endmodule
 '''
 PINS = '''
@@ -37,11 +48,12 @@ PINS = '''
 '''
 
 
-def _map(body, pins=PINS):
+def _map(body, pins=PINS, raw=False):
     """(channels by name, reporter) of a top with input pins ``i_*`` and
-    output pins ``o_*``. The rv_ifs of *body* are declared first."""
-    items = [x.strip() + ";\n" for x in body.split(";") if x.strip()]
-    body = "".join(sorted(items, key=lambda x: not x.startswith("rv_if")))
+    output pins ``o_*``. The rv_ifs of *body* are declared first, unless it is *raw*."""
+    if not raw:
+        items = [x.strip() + ";\n" for x in body.split(";") if x.strip()]
+        body = "".join(sorted(items, key=lambda x: not x.startswith("rv_if")))
     text = LIB + ('module top (input logic clk, rst, i_v, o_r, input byte i_d,\n'
                   '  output logic i_r, o_v, output byte o_d);\n' + body + pins + 'endmodule\n')
     c = pyslang.ast.Compilation()
@@ -121,9 +133,11 @@ M = "rv_if #(.T(byte)) m (clk, rst); "
       rv_if #(.T(byte), .PUT_TASK(0), .GET_TASK(0)) q (clk, rst);
       rv_slot #(byte) s0 (.clk, .rst, .i(p), .o(q));
       rv_slot #(byte) s1 (.clk, .rst, .i(q), .o(p));''', PINS, "p", "a ring of slots"),
-    (TWO % ("m", "m") + M + "rv_if #(.T(byte)) v [2] (clk, rst);", PINS, "v", "instance array"),
-    (IO + "eng a (.clk, .rst, .x(i), .y(m)); " + M + "deep d (.clk, .rst, .x(m)); "
-     "src c (.clk, .rst, .y(o));", PINS, "d", "neither an engine nor a slot"),
+    (TWO % ("m", "m") + M + "rv_if #(.T(byte)) v [2] (clk, rst);", PINS, "v[0]", "no producer"),
+    (IO + "busy d (.clk, .rst, .x(i), .y(o));", PINS, "d", "neither an engine nor a slot"),
+    (IO + "gated d (.clk, .rst, .x(i), .y(o));", PINS, "d.e", "port rst is not connected to a plain"),
+    (IO + "deep d (.clk, .rst, .x(i), .y(o)); src c (.clk, .rst, .y(o));", PINS, "o",
+     "2 producers: d.b.y, c.y"),
 ])
 def test_refused_with_its_position(body, pins, at, msg):
     ch, rep, text = _map(body, pins)
@@ -132,7 +146,47 @@ def test_refused_with_its_position(body, pins, at, msg):
     assert e.message.startswith(f"top.{at}: ")
     assert e.file_path == "t.sv"
     line = text.splitlines()[e.line - 1]
-    assert line[e.column - 1:].startswith(at)
+    assert line[e.column - 1:].startswith(at.split(".")[-1].split("[")[0])
+
+
+def _ends(ch):
+    return {n: (c.producer.inst, c.consumer.inst, c.capacity) for n, c in ch.items()}
+
+
+def test_levels_leave_only_their_names():
+    """An end is the engine inside, through any number of ports."""
+    ch, rep, _ = _map(IO + "deep d (.clk, .rst, .x(i), .y(o));")
+    assert not rep.errors
+    assert _ends(ch) == {"i": (None, "d.a.e", 2), "o": ("d.b", None, 4), "d.z": ("d.a.e", "d.b", 6)}
+
+
+def test_arrays_and_generate_blocks():
+    """The index is in the name, also with a range that goes down or is not from 0, and a slice
+    connects from the left."""
+    ch, rep, _ = _map("""
+      rv_if #(.T(byte), .PUT_TASK(0)) i (clk, rst);
+      rv_if #(.T(byte), .GET_TASK(0)) o (clk, rst);
+      rv_if #(.T(byte)) v [4:1] (clk, rst);
+      eng a (.clk, .rst, .x(i), .y(v[4]));
+      eng w [2] (.clk, .rst, .x(v[4:3]), .y(v[3:2]));
+      for (genvar k = 0; k < 2; k++) begin : g
+        if (k == 0) begin : h deep d (.clk, .rst, .x(v[2]), .y(v[1])); end
+        else begin : h eng d (.clk, .rst, .x(v[1]), .y(o)); end
+      end
+    """, raw=True)
+    assert not rep.errors
+    assert _ends(ch) == {
+        "i": (None, "a", 1), "o": ("g[1].h.d", None, 1), "v[4]": ("a", "w[0]", 2),
+        "v[3]": ("w[0]", "w[1]", 2), "v[2]": ("w[1]", "g[0].h.d.a.e", 2),
+        "v[1]": ("g[0].h.d.b", "g[1].h.d", 2), "g[0].h.d.z": ("g[0].h.d.a.e", "g[0].h.d.b", 6)}
+
+
+def test_pins_at_an_element_of_an_array():
+    ch, rep, _ = _map("rv_if #(.T(byte), .PUT_TASK(0), .GET_TASK(1)) v [1] (clk, rst);"
+                      "rv_if #(.T(byte), .GET_TASK(0)) o (clk, rst); eng a (.clk, .rst, .x(v[0]), .y(o));",
+                      PINS.replace("i.", "v[0]."))
+    assert not rep.errors
+    assert ch["v[0]"].producer.pins == {"valid": "i_v", "ready": "i_r", "data": "i_d"}
 
 
 def test_an_rv_if_that_does_not_say_what_it_holds():
