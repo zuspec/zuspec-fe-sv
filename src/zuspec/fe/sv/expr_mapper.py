@@ -33,6 +33,7 @@ from zuspec.ir.core.expr import (
     ExprStructField,
     ExprStructLiteral,
 )
+from zuspec.ir.core.data_type import DataTypeInt
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.config import SVToZuspecConfig
 
@@ -308,15 +309,23 @@ class ExprMapper:
         if v not in ("0", "1"):
             self.error_reporter.error(f"Unsupported unbased literal '{v}")
             return None
-        return ExprConstant(value=((1 << w) - 1) if v == "1" else 0, width=w)
+        return ExprConstant(value=((1 << w) - 1) if v == "1" else 0, width=w, signed=False)
 
     def _map_integer_literal(self, sv_expr) -> Optional[ExprConstant]:
         """Map integer literal."""
         try:
             # A sized literal (``1'b0``) keeps its width: a concatenation
-            # needs it.
-            width = 0 if sv_expr.isUnsizedInteger else sv_expr.type.bitWidth
-            return ExprConstant(value=int(sv_expr.value), width=width)
+            # needs it. Its sign is in ``signed``; None only for an unsized
+            # signed one (``16``).
+            if sv_expr.value.hasUnknown:
+                self.error_reporter.error(f"a literal with x or z bits: '{sv_expr.syntax}'")
+                return None
+            signed = bool(sv_expr.type.isSigned)
+            if sv_expr.isUnsizedInteger:
+                return ExprConstant(value=int(sv_expr.value), width=0,
+                                    signed=None if signed else False)
+            return ExprConstant(value=int(sv_expr.value), width=sv_expr.type.bitWidth,
+                                signed=signed)
         except Exception as e:
             self.error_reporter.error(f"Error mapping integer literal: {str(e)}")
             return None
@@ -352,7 +361,8 @@ class ExprMapper:
                     return ExprRefParam(name=name)
                 if getattr(sym.type, 'isIntegral', False):
                     return ExprConstant(value=int(sym.value.value),
-                                        width=sym.type.bitWidth)
+                                        width=sym.type.bitWidth,
+                                        signed=bool(sym.type.isSigned))
             return ExprRefLocal(name=name)
         except Exception as e:
             self.error_reporter.error(f"Error mapping named value: {str(e)}")
@@ -395,10 +405,25 @@ class ExprMapper:
             return None
         return ExprReplicate(count=int(n.value), value=value)
 
+    def _plain_bits(self, sv_expr) -> bool:
+        """A select counts bits from 0 in the IR, which does not hold a
+        packed array's bounds: a select of ``bit [15:8]``, ``bit [0:7]`` or
+        ``bit [3:0][7:0]`` is an error, not other bits."""
+        t = sv_expr.value.type.canonicalType
+        if type(t).__name__ != "PackedArrayType":
+            return True
+        if t.range.right == 0 and t.range.left >= 0 and t.elementType.bitWidth == 1:
+            return True
+        self.error_reporter.error(f"'{sv_expr.syntax}': a select of a packed array that is "
+                                  f"not one dimension of bits [n:0]: '{sv_expr.value.type}'")
+        return False
+
     def _map_range_select(self, sv_expr) -> Optional[ExprPartSelect]:
         """``x[h:l]`` (constant bounds), ``x[b +: w]`` and ``x[b -: w]``
         (constant width), as ``ExprPartSelect`` from the lowest bit."""
         K = pyslang.ast.RangeSelectionKind
+        if not self._plain_bits(sv_expr):
+            return None
         value = self.map_expression(sv_expr.value)
         if value is None:
             return None
@@ -450,6 +475,8 @@ class ExprMapper:
     def _map_element_select(self, sv_expr) -> Optional[ExprSubscript]:
         """Map element select (array subscript)."""
         try:
+            if not self._plain_bits(sv_expr):
+                return None
             # Get base array
             value = self.map_expression(sv_expr.value)
             if value is None:
@@ -510,6 +537,16 @@ class ExprMapper:
         try:
             operand = self.map_expression(sv_expr.operand)
             syn = getattr(sv_expr, "syntax", None)
+            if (operand is not None and self.type_fn is not None and syn is not None
+                    and syn.kind.name == "SignedCastExpression"):
+                # ``signed'(x)``: the same bits. (``const'(x)`` has this
+                # kind too, and x's sign.)
+                t = sv_expr.type
+                if bool(t.isSigned) == bool(sv_expr.operand.type.isSigned):
+                    return operand
+                return ExprCast(target_type=DataTypeInt(
+                    bits=int(t.bitWidth), signed=bool(t.isSigned),
+                    four_state=bool(t.isFourState)), value=operand)
             if (operand is not None and self.type_fn is not None and syn is not None
                     and syn.kind.name == "CastExpression"):
                 t = self.type_fn(sv_expr.type)
