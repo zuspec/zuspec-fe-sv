@@ -68,10 +68,10 @@ from typing import Dict, List, Optional
 import pyslang
 
 from zuspec.ir.core.domain import DomainRef
-from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprHierarchical,
+from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprCast, ExprHierarchical,
                                  ExprHierarchicalElem)
 from zuspec.ir.core.fields import SignalDirection
-from zuspec.ir.core.data_type import Function
+from zuspec.ir.core.data_type import DataTypeInt, Function
 from zuspec.ir.core.proc_block import (ApiImpl, ExprInReset, PortCall, ProcBlock, ProcConst,
                                        ProcKind, SyncXingUse)
 from zuspec.ir.core.stmt import Arg, Arguments, StmtAssign
@@ -436,6 +436,53 @@ def _user_tasks(cls) -> list:
     return out
 
 
+_BITWISE = (pyslang.ast.BinaryOperator.BinaryAnd, pyslang.ast.BinaryOperator.BinaryOr,
+            pyslang.ast.BinaryOperator.BinaryXor)
+#: What has its own width and sign wherever it stands.
+_FIXED = (_EK.NamedValue, _EK.HierarchicalValue, _EK.MemberAccess, _EK.ElementSelect,
+          _EK.RangeSelect, _EK.Concatenation, _EK.Replication, _EK.Call)
+_ONE_BIT = (_EK.BinaryOp, _EK.UnaryOp, _EK.Inside)
+
+
+def _as_wire(e, t) -> bool:
+    """True if *e*, put in the place of a wire of type *t*, is the wire's
+    value in any expression: it has the type's width and sign, and what is
+    around it cannot widen what is computed in it."""
+    k = e.kind
+    if k == _EK.Conversion and e.conversionKind != pyslang.ast.ConversionKind.Explicit:
+        return _as_wire(e.operand, t)
+    if e.type.bitWidth != t.bitWidth or bool(e.type.isSigned) != bool(t.isSigned):
+        return False
+    c = t.canonicalType
+    if (c.isStruct or c.isPackedUnion) and not c.isMatching(e.type.canonicalType):
+        return False
+    if k in _FIXED or k in (_EK.Conversion, _EK.StructuredAssignmentPattern):
+        return True
+    if k == _EK.IntegerLiteral:
+        return True                 # its width and sign are in the constant
+    if t.isSigned:
+        return False                # an unsigned neighbour changes how it widens
+    if k == _EK.ConditionalOp:
+        return _as_wire(e.left, t) and _as_wire(e.right, t)
+    if k == _EK.BinaryOp and e.op in _BITWISE:
+        return _as_wire(e.left, t) and _as_wire(e.right, t)
+    return k in _ONE_BIT and _is_truth(e)
+
+
+def _is_truth(e) -> bool:
+    """An operator whose result is one bit whatever its operands are."""
+    if e.kind == _EK.Inside:
+        return True
+    B, U = pyslang.ast.BinaryOperator, pyslang.ast.UnaryOperator
+    return e.op in (
+        B.Equality, B.Inequality, B.CaseEquality, B.CaseInequality, B.GreaterThan,
+        B.GreaterThanEqual, B.LessThan, B.LessThanEqual, B.WildcardEquality,
+        B.WildcardInequality, B.LogicalAnd, B.LogicalOr, B.LogicalImplication,
+        B.LogicalEquivalence) if e.kind == _EK.BinaryOp else e.op in (
+        U.LogicalNot, U.BitwiseAnd, U.BitwiseOr, U.BitwiseXor, U.BitwiseNand,
+        U.BitwiseNor, U.BitwiseXnor)
+
+
 class _ProcExprMapper(ExprMapper):
     """``read()`` as the signal, ``in_reset`` as ``ExprInReset``; signal
     and field paths as attribute chains on the self field."""
@@ -443,6 +490,23 @@ class _ProcExprMapper(ExprMapper):
     def __init__(self, config, reporter, owner: "ProcMapper"):
         super().__init__(config, reporter)
         self._owner = owner
+
+    def _driver(self, t, drv):
+        """The driver *drv* of a wire of type *t*, in the wire's place: a cast
+        to *t* unless *drv* is the same value there without one."""
+        e = self.map_expression(drv)
+        if e is None or self.type_fn is None or not t.isIntegral or _as_wire(drv, t):
+            return e
+        c = t.canonicalType
+        if c.isStruct or c.isPackedUnion or c.isEnum:
+            tt = self.type_fn(t)
+            if tt is None:
+                self.error_reporter.error(f"a wire of type '{t}' whose value has another type")
+                return None
+        else:
+            tt = DataTypeInt(bits=int(t.bitWidth), signed=bool(t.isSigned),
+                             four_state=bool(t.isFourState))
+        return ExprCast(target_type=tt, value=e)
 
     def _map_expression(self, sv_expr):
         o = self._owner
@@ -453,7 +517,7 @@ class _ProcExprMapper(ExprMapper):
                 # ``wire`` is its driver, substituted at each use.
                 drv = o._subst.get(str(sv_expr.symbol.hierarchicalPath))
                 if drv is not None:
-                    return self.map_expression(drv)
+                    return self._driver(sv_expr.type, drv)
             elif k in (_EK.MemberAccess, _EK.ElementSelect, _EK.RangeSelect) \
                     and sv_expr.syntax is not None:
                 prev, self._hv_syntax = getattr(self, "_hv_syntax", None), sv_expr.syntax

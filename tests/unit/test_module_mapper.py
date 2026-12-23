@@ -391,3 +391,60 @@ def test_two_functions_with_one_name_are_refused():
     comp, errs = _map(pkg + _wrap(FUNCS.replace("t = one(v);", "t = p2::one(v);")))
     assert comp is None
     assert any("two functions with the name 'one'" in e for e in errs)
+
+
+WIRES = '''
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  logic [7:0] x;
+  logic [3:0] p, q;
+  logic signed [3:0] s;
+  wire W = E;
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      x <= 8'd0;
+    end else begin
+      if (out.room) begin : go
+        x <= USE;
+        out.load(x);
+      end
+    end
+  end
+endmodule
+'''
+
+
+@pytest.mark.parametrize("wire, expr, cast", [
+    ("[3:0] w", "p + q", (4, False)),           # no carry, however wide the use is
+    ("[7:0] w", "p + q", (8, False)),           # the carry is in w
+    ("[7:0] w", "p", (8, False)),
+    ("signed [3:0] w", "p", (4, True)),
+    ("[3:0] w", "s", (4, False)),
+    ("[7:0] w", "s", (8, False)),
+    ("[3:0] w", "~p", (4, False)),              # ones above bit 3 in a wider use
+    ("[3:0] w", "5", (4, False)),
+    ("[3:0] w", "p >> 1", (4, False)),
+    ("[7:0] w", "p & q", (8, False)),
+    ("[3:0] w", "p", None),                     # nothing to keep: no cast
+    ("signed [3:0] w", "s", None),
+    ("[3:0] w", "p & q", None),
+    ("[3:0] w", "x[0] ? p : (q | 4'd1)", None),
+    ("[3:0] w", "x[7:4]", None),
+    ("[7:0] w", "{p, q}", None),
+    ("w", "p == q && !x[0]", None),
+])
+def test_gform_wire_keeps_width_and_sign(wire, expr, cast):
+    from zuspec.ir.core.expr import ExprBin, ExprCast
+    src = WIRES.replace("W =", wire + " =").replace("E;", expr + ";", 1).replace("USE", "x ^ w")
+    comp, errs = _gmap(_wrap(src))
+    assert errs == []
+    (blk,) = comp.proc_blocks
+    asg = [s for s in _walk(blk.body, []) if isinstance(s, StmtAssign)
+           and isinstance(s.value, ExprBin) and s.value.op.name == "BitXor"]
+    v = asg[0].value.rhs
+    if cast is None:
+        assert not isinstance(v, ExprCast)
+    else:
+        assert isinstance(v, ExprCast)
+        assert (v.target_type.bits, bool(v.target_type.signed)) == cast
+        assert v.loc is not None
