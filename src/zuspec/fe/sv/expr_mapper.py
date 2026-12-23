@@ -537,6 +537,11 @@ class ExprMapper:
         try:
             operand = self.map_expression(sv_expr.operand)
             syn = getattr(sv_expr, "syntax", None)
+            # A cast right inside parentheses, so also the inner one of
+            # ``16'(8'(x))``, has the parentheses as its syntax.
+            while (syn is not None and syn.kind.name == "ParenthesizedExpression"
+                    and sv_expr.conversionKind == pyslang.ast.ConversionKind.Explicit):
+                syn = syn.expression
             if (operand is not None and self.type_fn is not None and syn is not None
                     and syn.kind.name == "SignedCastExpression"):
                 # ``signed'(x)``: the same bits. (``const'(x)`` has this

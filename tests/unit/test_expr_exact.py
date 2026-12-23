@@ -51,6 +51,21 @@ def test_cast_that_changes_nothing(text):
     assert not errs and isinstance(e, ExprRefLocal)
 
 
+@pytest.mark.parametrize("text, widths", [
+    ("16'(4'(b))", (16, 4)), ("(4'(b))", (4,)), ("((4'(b))) + b", (4,)), ("16'((4'(b)))", (16, 4)),
+    ("16'(signed'(b))", (16, 8)), ("signed'(4'(b))", (4, 4)), ("signed'(6'(4'(b)))", (6, 6, 4))])
+def test_cast_in_parentheses_is_a_cast(text, widths):
+    """slang gives such a cast the syntax of the parentheses."""
+    e, errs = _map(text)
+    assert not errs
+    e = getattr(e, "lhs", e)
+    got = []
+    while isinstance(e, ExprCast):
+        got.append(e.target_type.bits)
+        e = e.value
+    assert tuple(got) == widths and isinstance(e, ExprRefLocal)
+
+
 @pytest.mark.parametrize("text", ["signed'(sb + sb)", "unsigned'(b + b)"])
 def test_cast_to_the_sign_it_has_keeps_its_width(text):
     """The carry is lost in the cast, also in a wider expression."""
