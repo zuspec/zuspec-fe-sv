@@ -48,6 +48,12 @@ the input of the ``guarded_to_task`` pass (scoping §4):
 ``(* fw_choice *)`` before ``module`` says that the module's result may depend
 on when items arrive (an arbiter): ``pragmas['fw_choice']`` of its block.
 
+A G-form module may have an array of channels, ``rv_if.cons i [N]``: each
+element is an endpoint of its own, ``i[0]``, ``i[1]``, .. SystemVerilog has
+only constant indices there, so there is one action per element; one whose
+guard is false for this *N* (``if (2 < N && i[2 % N].has ..)``) is left out.
+``assign has[k] = i[k].has`` in a generate loop makes a vector of them.
+
 Parameters and localparams are folded: the module is mapped as an
 elaborated instance (pyslang ``InstanceSymbol``)."""
 from typing import Callable, List, Optional
@@ -57,7 +63,7 @@ import pyslang
 
 from zuspec.ir.core.base import Loc
 from zuspec.ir.core.data_type import DataTypeArray, DataTypeComponent
-from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCall, ExprConstant,
+from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCall, ExprConcat, ExprConstant,
                                  ExprHierarchical, ExprRefLocal, ExprRefUnresolved, ExprUnary, BinOp, UnaryOp,
                                  ExprBool, BoolOp)
 from zuspec.ir.core.protocol_hub import ApiEndpoint
@@ -84,12 +90,34 @@ G_MODPORTS = {"cons": frozenset({"has", "item", "pop"}),
               "prod": frozenset({"room", "load"})}
 
 
-def rv_item_type(inst, port):
-    """The slang item type ``T`` of the ``rv_if`` instance connected to
-    interface port *port* of instance *inst*, or None."""
+def port_elements(inst, port) -> list:
+    """What is connected to interface port *port* of instance *inst*: pairs of
+    a name and a slang instance (None if not known). An array port has a pair
+    for each element, named ``i[0]``, .., the leftmost one first."""
     pc = inst.getPortConnection(port)
     ic = getattr(pc, "ifaceConn", None) if pc is not None else None
     ch = ic[0] if isinstance(ic, tuple) else ic
+    dims = port.declaredRange or []
+    if not dims:
+        return [(port.name, ch)]
+    if len(dims) > 1 or getattr(ch, "kind", None) != _SK.InstanceArray \
+            or len(ch.elements) != dims[0].width:
+        return [(port.name, None)]
+    step = 1 if dims[0].right >= dims[0].left else -1
+    return [(f"{port.name}[{dims[0].left + step * n}]", e if e.kind == _SK.Instance else None)
+            for n, e in enumerate(ch.elements)]
+
+
+def rv_item_type(inst, port):
+    """The slang item type ``T`` of the ``rv_if`` instance connected to
+    interface port *port* of instance *inst*, or None (as for an array)."""
+    if port.declaredRange:
+        return None
+    return _item_type(port_elements(inst, port)[0][1])
+
+
+def _item_type(ch):
+    """The slang item type ``T`` of ``rv_if`` instance *ch*, or None."""
     body = getattr(ch, "body", None)
     if body is None:
         return None
@@ -185,9 +213,10 @@ class ModuleMapper:
         body = inst.body
         eps: List[ApiEndpoint] = []
         ifports = {}
+        self._elems = {}
         always, always_ff, assigns, nets = [], [], [], []
         state = []          # module-level variables: the process's state
-        for m in body:
+        for m in self._flat_members(mod, body):
             k = m.kind
             if k == _SK.InterfacePort:
                 if m.interfaceDef is None or m.interfaceDef.name != RV_IF \
@@ -196,16 +225,19 @@ class ModuleMapper:
                               "rv_if.cons/rv_if.prod")
                     continue
                 api, meths = RV_MODPORTS[m.modport]
-                t = rv_item_type(inst, m)
-                if t is None:
-                    self._err(f"{mod}.{m.name}", "the item type of the rv_if connected "
-                              "here is not known")
-                    continue
-                eps.append(ApiEndpoint(name=m.name, kind="port", api=api,
-                                       api_params={"T": self.type_fn(t)},
-                                       api_scope=STD_SCOPE))
-                eps[-1].loc = self._locs.at(m.location)
-                ifports[m.name] = (meths, G_MODPORTS[m.modport])
+                for pname, ch in port_elements(inst, m):
+                    t = _item_type(ch)
+                    if t is None:
+                        self._err(f"{mod}.{pname}", "the item type of the rv_if connected "
+                                  "here is not known")
+                        continue
+                    eps.append(ApiEndpoint(name=pname, kind="port", api=api,
+                                           api_params={"T": self.type_fn(t)},
+                                           api_scope=STD_SCOPE))
+                    eps[-1].loc = self._locs.at(m.location)
+                    ifports[pname] = (meths, G_MODPORTS[m.modport])
+                    if pname != m.name:
+                        self._elems[m.name, ch.hierarchicalPath] = pname
             elif k == _SK.Port:
                 if m.name not in CLOCK_RESET:
                     self._err(f"{mod}.{m.name}", "a pin port other than clk/rst (a "
@@ -233,6 +265,9 @@ class ModuleMapper:
         if always_ff:
             return self._gmodule(mod, name, inst, eps, ifports, always + always_ff,
                                  state, assigns, nets)
+        if self._elems:
+            self._err(f"{mod}.{next(iter(self._elems))[0]}", "an array of channels at a "
+                      "P-form module (G-form only)")
         ifports = {n: v[0] for n, v in ifports.items()}
         for m in assigns + nets:
             self._err(f"{mod}.{m.name}" if m.name else mod,
@@ -246,6 +281,19 @@ class ModuleMapper:
         return DataTypeComponent(name=name or mod, super=None, fields=[],
                                  api_endpoints=eps, proc_blocks=[blk],
                                  proc_funcs=funcs, proc_consts=consts)
+
+    def _flat_members(self, mod: str, scope, inside=False):
+        """The members of a module, and the assigns in its generate blocks."""
+        for m in scope:
+            if m.kind in (_SK.GenerateBlock, _SK.GenerateBlockArray):
+                if not getattr(m, "isUninstantiated", False):
+                    yield from self._flat_members(mod, m, True)
+            elif inside and m.kind not in (_SK.ContinuousAssign, _SK.Genvar, _SK.Parameter,
+                                           _SK.EmptyMember):
+                self._err(mod, f"a {m.kind.name} in a generate block (only 'assign' is "
+                          "read there)", self._locs.at(m.location))
+            else:
+                yield m
 
     def _run(self, mod: str, pb, ifports, state=()):
         """The process (None after an error), and the functions and tables it uses."""
@@ -301,14 +349,31 @@ class ModuleMapper:
         if len(blocks) != 1 or blocks[0].procedureKind != pyslang.ast.ProceduralBlockKind.AlwaysFF:
             self._err(mod, f"{len(blocks)} processes (a G-form module has one always_ff)")
             return None
-        subst = {}
+        subst, bits = {}, {}
         for a in assigns:
             e = a.assignment
+            if e.left.kind == pyslang.ast.ExpressionKind.ElementSelect:
+                bit = _bit_of(e.left)
+                if bit is None:
+                    self._err(mod, f"'assign {e.syntax}': only to a whole variable, or to one "
+                              "bit of a vector", self._locs.at(a.location))
+                    return None
+                v, n = bit
+                got = bits.setdefault(str(v.hierarchicalPath), [None] * v.type.bitWidth)
+                got[n] = (e.left.type, e.right)
+                continue
             if e.left.kind != pyslang.ast.ExpressionKind.NamedValue:
                 self._err(mod, f"'assign {e.syntax}': only to a whole variable")
                 return None
             subst[str(e.left.symbol.hierarchicalPath)] = e.right
+        for path, got in bits.items():
+            if None in got or path in subst:
+                self._err(f"{mod}.{path.rpartition('.')[2]}", "each bit needs one 'assign'")
+                return None
+            subst[path] = got
         for n in nets:
+            if str(n.hierarchicalPath) in bits and n.initializer is None:
+                continue
             if n.initializer is None:
                 self._err(f"{mod}.{n.name}", "a wire with no value (G-form: 'wire x = e')")
                 return None
@@ -337,6 +402,8 @@ class ModuleMapper:
         pm._em.error_reporter = pm._sm.error_reporter = rep
         pm._em.locs = self._locs
         pm._aliases, pm._ifports, pm._subst = {}, dict(ifports), subst
+        pm._ifelems = self._elems
+        ctx = pyslang.ast.EvalContext(pb)
         decls, reset, body = [], [], []
         try:
             decls = self._state_decls(pm, state, arrays=True)
@@ -348,11 +415,13 @@ class ModuleMapper:
                     rep.error(f"'{str(a.syntax).strip()[:60]}': a statement other than a "
                               f"guarded action 'if (g) begin : name ... end'")
                     continue
+                if _never(a.conditions[0].expr, ctx):
+                    continue
                 st = pm._sm.map_statements([a])
                 if len(st) != 1 or not isinstance(st[0], StmtIf):
                     continue
                 st = st[0]
-                st.test = _strip_not_rst(st.test)
+                st.test = _strip_true(_strip_not_rst(st.test))
                 st.pragmas["fw_action"] = lbl
                 body.append(st)
             pm._pkg_funcs()
@@ -402,6 +471,46 @@ def _action_name(s) -> Optional[str]:
     if t.kind != _STK.Block or t.blockSymbol is None or not t.blockSymbol.name:
         return None
     return t.blockSymbol.name
+
+
+def _bit_of(e):
+    """The variable and the bit number (0: the lowest) of the target ``v[3]``,
+    if *v* is a packed vector of single bits; None for anything else."""
+    v, t = e.value, e.value.type.canonicalType
+    c = e.selector.constant
+    if v.kind != pyslang.ast.ExpressionKind.NamedValue or not t.isIntegral \
+            or e.type.bitWidth != 1 or c is None or not t.hasFixedRange:
+        return None
+    r, n = t.fixedRange, int(c.value)
+    return (v.symbol, abs(n - r.right)) if r.lower <= n <= r.upper else None
+
+
+def _never(e, ctx) -> bool:
+    """Is guard *e* a constant 0, or has it a conjunct that is one?"""
+    if e.kind == pyslang.ast.ExpressionKind.BinaryOp \
+            and e.op == pyslang.ast.BinaryOperator.LogicalAnd:
+        return _never(e.left, ctx) or _never(e.right, ctx)
+    v = e.eval(ctx)
+    return bool(v) and v.isFalse()
+
+
+def _strip_true(e):
+    """*e* without the conjuncts that compare two constants: ``_never`` found
+    them true."""
+    if isinstance(e, ExprBool) and e.op == BoolOp.And:
+        vals = [_strip_true(v) for v in e.values if not _constants(v)]
+        return vals[0] if len(vals) == 1 else ExprBool(op=e.op, values=vals, loc=e.loc) if vals else e
+    if isinstance(e, ExprBin) and e.op == BinOp.And:
+        if _constants(e.lhs):
+            return _strip_true(e.rhs)
+        if _constants(e.rhs):
+            return _strip_true(e.lhs)
+        return ExprBin(lhs=_strip_true(e.lhs), op=e.op, rhs=_strip_true(e.rhs), loc=e.loc)
+    return e
+
+
+def _constants(e) -> bool:
+    return isinstance(e, ExprBin) and isinstance(e.lhs, ExprConstant) and isinstance(e.rhs, ExprConstant)
 
 
 def _not_rst(e) -> bool:

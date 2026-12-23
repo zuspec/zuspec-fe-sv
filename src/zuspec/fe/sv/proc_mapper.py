@@ -63,12 +63,12 @@ the message:
 Clock and reset domains are not set here: they come from the domains the
 written interfaces resolve to, which the caller knows.
 """
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import pyslang
 
 from zuspec.ir.core.domain import DomainRef
-from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprCast, ExprHierarchical,
+from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprCast, ExprConcat, ExprHierarchical,
                                  ExprHierarchicalElem)
 from zuspec.ir.core.fields import SignalDirection
 from zuspec.ir.core.data_type import DataTypeInt, Function
@@ -516,6 +516,9 @@ class _ProcExprMapper(ExprMapper):
                 # G-form: an ``assign``ed variable or an initialized
                 # ``wire`` is its driver, substituted at each use.
                 drv = o._subst.get(str(sv_expr.symbol.hierarchicalPath))
+                if isinstance(drv, list):       # one driver for each bit, the lowest first
+                    vals = [self._driver(t, d) for t, d in reversed(drv)]
+                    return None if None in vals else ExprConcat(values=vals)
                 if drv is not None:
                     return self._driver(sv_expr.type, drv)
             elif k in (_EK.MemberAccess, _EK.ElementSelect, _EK.RangeSelect) \
@@ -532,6 +535,8 @@ class _ProcExprMapper(ExprMapper):
                 # the receiver then comes from the enclosing select.
                 syn = sv_expr.syntax if sv_expr.syntax is not None else getattr(self, "_hv_syntax", None)
                 rcv = str(syn).strip().split(".")[0].strip() if syn is not None else None
+                if rcv is not None and o._ifelems:
+                    rcv = self._elem(rcv.split("[")[0].strip(), sv_expr.symbol) or rcv
                 name = sv_expr.symbol.name
                 if rcv in o._ifports:
                     if name not in o._ifports[rcv]:
@@ -542,6 +547,11 @@ class _ProcExprMapper(ExprMapper):
                     return ExprCall(func=ExprAttribute(value=ExprHierarchical(
                         elements=[ExprHierarchicalElem(name=rcv)]), attr=name), args=[])
         return super()._map_expression(sv_expr)
+
+    def _elem(self, port, member):
+        """The element of array port *port* whose interface has *member*: the
+        index may be any constant expression, so slang's instance decides."""
+        return self._owner._ifelems.get((port, member.hierarchicalPath.rpartition(".")[0]))
 
     def _args(self, sv_expr):
         args = []
@@ -564,6 +574,8 @@ class _ProcExprMapper(ExprMapper):
             # receiver is the port named in the call's syntax
             # (module_mapper: an rv_if port is a std get/put endpoint).
             rcv = _receiver(sv_expr)
+            if o._ifelems:
+                rcv = self._elem(rcv, sub) or rcv
             if rcv in o._ifports:
                 if name not in o._ifports[rcv]:
                     self.error_reporter.error(
@@ -725,8 +737,12 @@ class ProcMapper:
         # A module's interface ports: name -> the methods callable on it
         # (set by module_mapper.ModuleMapper).
         self._ifports: Dict[str, frozenset] = {}
+        # The elements of its array ports: (port, path of the interface
+        # instance connected to an element) -> the element's name, ``i[0]``.
+        self._ifelems: Dict[Tuple[str, str], str] = {}
         # G-form: hierarchical path of an assign-driven variable or an
-        # initialized wire -> its slang driver expression (module_mapper).
+        # initialized wire -> its slang driver expression, or a list of
+        # (type, driver) for each bit (module_mapper).
         self._subst: Dict[str, object] = {}
         self.api_impls: List[ApiImpl] = []   # set by map()
         # The package functions and tables the blocks use (set by map()).

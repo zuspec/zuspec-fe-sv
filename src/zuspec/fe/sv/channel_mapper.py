@@ -28,7 +28,7 @@ import pyslang
 
 from zuspec.ir.core.item_channel import ChannelEnd, ItemChannel
 from zuspec.fe.sv.error import ErrorReporter
-from zuspec.fe.sv.module_mapper import RV_IF, RV_MODPORTS
+from zuspec.fe.sv.module_mapper import RV_IF, RV_MODPORTS, port_elements
 from zuspec.fe.sv.source_loc import SourceLoc
 
 _SK = pyslang.ast.SymbolKind
@@ -198,17 +198,15 @@ class ChannelMapper:
             for p in m.body:
                 if p.kind != _SK.InterfacePort:
                     continue
-                pc = m.getPortConnection(p)
-                ic = getattr(pc, "ifaceConn", None) if pc is not None else None
-                ch = ic[0] if isinstance(ic, tuple) else ic
                 # slang gives the instance itself, behind the ports of all levels
-                net = nets.get(self._name(ch)) if ch is not None else None
-                if net is None or p.modport not in RV_MODPORTS:
-                    self._err(m, f"port {p.name} is not the prod or cons of an {RV_IF} "
-                              "in this top")
-                    continue
-                net.ends[p.modport].append((m, p.name, slot))
-                at[p.modport] = net
+                for name, ch in port_elements(m, p):
+                    net = nets.get(self._name(ch)) if ch is not None else None
+                    if net is None or p.modport not in RV_MODPORTS:
+                        self._err(m, f"port {name} is not the prod or cons of an {RV_IF} "
+                                  "in this top")
+                        continue
+                    net.ends[p.modport].append((m, name, slot))
+                    at[p.modport] = net
             if at and not slot:
                 self.instances[self._name(m)] = m
             if slot and len(at) == 2:
