@@ -540,9 +540,11 @@ class ExprMapper:
             if (operand is not None and self.type_fn is not None and syn is not None
                     and syn.kind.name == "SignedCastExpression"):
                 # ``signed'(x)``: the same bits. (``const'(x)`` has this
-                # kind too, and x's sign.)
+                # kind too, and x's sign.) Kept when x has that sign already:
+                # what is around the cast does not widen what is in it.
                 t = sv_expr.type
-                if bool(t.isSigned) == bool(sv_expr.operand.type.isSigned):
+                if (bool(t.isSigned) == bool(sv_expr.operand.type.isSigned)
+                        and sv_expr.operand.kind.name == "NamedValue"):
                     return operand
                 return ExprCast(target_type=DataTypeInt(
                     bits=int(t.bitWidth), signed=bool(t.isSigned),

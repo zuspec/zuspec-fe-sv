@@ -51,6 +51,13 @@ def test_cast_that_changes_nothing(text):
     assert not errs and isinstance(e, ExprRefLocal)
 
 
+@pytest.mark.parametrize("text", ["signed'(sb + sb)", "unsigned'(b + b)"])
+def test_cast_to_the_sign_it_has_keeps_its_width(text):
+    """The carry is lost in the cast, also in a wider expression."""
+    e, errs = _map(text)
+    assert not errs and isinstance(e, ExprCast) and e.target_type.bits == 8
+
+
 @pytest.mark.parametrize("text", ["nz[9]", "nz[9:8]", "up[1]", "md[1]", "md[1][2]", "md[2:1]"])
 def test_select_the_ir_cannot_say(text):
     e, errs = _map(text)
