@@ -63,7 +63,7 @@ import pyslang
 
 from zuspec.ir.core.base import Loc
 from zuspec.ir.core.data_type import DataTypeArray, DataTypeComponent
-from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCall, ExprConcat, ExprConstant,
+from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCompare, ExprCall, ExprConcat, ExprConstant,
                                  ExprHierarchical, ExprRefLocal, ExprRefUnresolved, ExprUnary, BinOp, UnaryOp,
                                  ExprBool, BoolOp)
 from zuspec.ir.core.protocol_hub import ApiEndpoint
@@ -93,7 +93,7 @@ G_MODPORTS = {"cons": frozenset({"has", "item", "pop"}),
 def port_elements(inst, port) -> list:
     """What is connected to interface port *port* of instance *inst*: pairs of
     a name and a slang instance (None if not known). An array port has a pair
-    for each element, named ``i[0]``, .., the leftmost one first."""
+    for each element, named ``i[0]``, .., the lowest index first."""
     pc = inst.getPortConnection(port)
     ic = getattr(pc, "ifaceConn", None) if pc is not None else None
     ch = ic[0] if isinstance(ic, tuple) else ic
@@ -103,8 +103,9 @@ def port_elements(inst, port) -> list:
     if len(dims) > 1 or getattr(ch, "kind", None) != _SK.InstanceArray \
             or len(ch.elements) != dims[0].width:
         return [(port.name, None)]
-    step = 1 if dims[0].right >= dims[0].left else -1
-    return [(f"{port.name}[{dims[0].left + step * n}]", e if e.kind == _SK.Instance else None)
+    # slang gives the array as the port sees it: in the order of the port's
+    # index, whichever way the ranges of the two run (left goes to left).
+    return [(f"{port.name}[{dims[0].lower + n}]", e if e.kind == _SK.Instance else None)
             for n, e in enumerate(ch.elements)]
 
 
@@ -510,7 +511,7 @@ def _strip_true(e):
 
 
 def _constants(e) -> bool:
-    return isinstance(e, ExprBin) and isinstance(e.lhs, ExprConstant) and isinstance(e.rhs, ExprConstant)
+    return isinstance(e, ExprCompare) and all(isinstance(x, ExprConstant) for x in [e.left, *e.comparators])
 
 
 def _not_rst(e) -> bool:

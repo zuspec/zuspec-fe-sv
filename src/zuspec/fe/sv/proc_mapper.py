@@ -550,8 +550,11 @@ class _ProcExprMapper(ExprMapper):
 
     def _elem(self, port, member):
         """The element of array port *port* whose interface has *member*: the
-        index may be any constant expression, so slang's instance decides."""
-        return self._owner._ifelems.get((port, member.hierarchicalPath.rpartition(".")[0]))
+        index may be any constant expression, so slang's instance decides. The
+        path of a signal has the modport in it, that of a function has not."""
+        path = member.hierarchicalPath.rpartition(".")[0]
+        elems = self._owner._ifelems
+        return elems.get((port, path)) or elems.get((port, path.rpartition(".")[0]))
 
     def _args(self, sv_expr):
         args = []

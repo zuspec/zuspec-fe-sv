@@ -34,6 +34,21 @@ module deep (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);
   one a (.clk, .rst, .x(x), .y(z));
   eng b (.clk, .rst, .x(z), .y(y));
 endmodule
+module split (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y [2]);
+  always_ff @(posedge clk) begin end
+endmodule
+module join2 (input logic clk, input logic rst, rv_if.cons x [2], rv_if.prod y);
+  always_ff @(posedge clk) begin end
+endmodule
+module level (input logic clk, input logic rst, rv_if.cons x [2], rv_if.prod y);
+  join2 e (.*);
+endmodule
+module down (input logic clk, input logic rst, rv_if.cons x [8:7], rv_if.prod y);
+  join2 e (.*);
+endmodule
+module sink (input logic clk, input logic rst, rv_if.cons x);
+  always_ff @(posedge clk) begin end
+endmodule
 module busy (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);
   eng e (.*);
   logic n; always_ff @(posedge clk) n <= x.valid;
@@ -179,6 +194,27 @@ def test_arrays_and_generate_blocks():
         "i": (None, "a", 1), "o": ("g[1].h.d", None, 1), "v[4]": ("a", "w[0]", 2),
         "v[3]": ("w[0]", "w[1]", 2), "v[2]": ("w[1]", "g[0].h.d.a.e", 2),
         "v[1]": ("g[0].h.d.b", "g[1].h.d", 2), "g[0].h.d.z": ("g[0].h.d.a.e", "g[0].h.d.b", 6)}
+
+
+@pytest.mark.parametrize("dim, conn, left, right, rest", [
+    ("[2]", "v", "v[0]", "v[1]", ()), ("[3:2]", "v", "v[3]", "v[2]", ()),
+    ("[4]", "v[1:2]", "v[1]", "v[2]", (0, 3)), ("[4:1]", "v[3:2]", "v[3]", "v[2]", (1, 4))])
+@pytest.mark.parametrize("level", ["level", "down"])
+def test_an_array_port(dim, conn, left, right, rest, level):
+    """An end at an array port names its element; elements connect from the left, also through a level."""
+    rest = " ".join(f"src p{k} (.clk, .rst, .y(v[{k}])); sink q{k} (.clk, .rst, .x(v[{k}]));" for k in rest)
+    ch, rep, _ = _map(f"""
+      rv_if #(.T(byte), .PUT_TASK(0)) i (clk, rst);
+      rv_if #(.T(byte), .GET_TASK(0)) o (clk, rst);
+      rv_if #(.T(byte)) v {dim} (clk, rst);
+      split s (.clk, .rst, .x(i), .y({conn}));
+      {level} j (.clk, .rst, .x({conn}), .y(o));
+      {rest}
+    """, raw=True)
+    assert not rep.errors, [e.message for e in rep.errors]
+    ends = {n: (c.producer.inst, c.producer.port, c.consumer.inst, c.consumer.port) for n, c in ch.items()}
+    assert ends[left] == ("s", "y[0]", "j.e", "x[0]")
+    assert ends[right] == ("s", "y[1]", "j.e", "x[1]")
 
 
 def test_pins_at_an_element_of_an_array():

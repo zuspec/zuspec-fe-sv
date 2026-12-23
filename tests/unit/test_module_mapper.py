@@ -471,3 +471,123 @@ def test_gform_choice_mark(mark, marked):
     comp, errs = _gmap(_wrap(GMOD.replace("module eng", mark + " module eng")))
     assert errs == []
     assert comp.proc_blocks[0].pragmas == ({"fw_choice": True} if marked else {})
+
+
+# -- arrays of channels -------------------------------------------------
+ARR = '''
+module eng #(parameter int N = 2) (input logic clk, input logic rst, rv_if.cons i [N], rv_if.prod o);
+  bit last;
+  wire [N-1:0] has;
+  for (genvar k = 0; k < N; k++) begin : g
+    assign has[k] = i[k].has;
+  end
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      last <= 1'b0;
+    end else begin
+      if (0 < N && i[0 % N].has && o.room) begin : take0
+        o.load(i[0 % N].item); i[0 % N].pop(); last <= 1'b0;
+      end
+      if (1 < N && i[1 % N].has && o.room) begin : take1
+        o.load(i[1 % N].item); i[1 % N].pop(); last <= ^has;
+      end
+      if (2 < N && i[2 % N].has && o.room) begin : take2
+        o.load(i[2 % N].item); i[2 % N].pop();
+      end
+    end
+  end
+endmodule
+module top (input logic clk, rst);
+  rv_if #(.T(logic [7:0])) a [DIM] (clk, rst);
+  rv_if #(.T(logic [7:0])) o (clk, rst);
+  eng #(.N(NN)) u (.clk, .rst, .i(a), .o(o));
+endmodule
+'''
+
+
+def _amap(n=2, dim=None, edits=()):
+    src = ARR.replace("DIM", dim or str(n)).replace("NN", str(n))
+    for old, new in edits:
+        assert old in src
+        src = src.replace(old, new)
+    return _gmap(src)
+
+
+def _calls_in(x):
+    """(endpoint, member) of each use of a channel under *x*, in order."""
+    from zuspec.ir.core.expr import ExprCall, ExprHierarchical
+    return [(c.func.value.elements[0].name, c.func.attr) for c in _walk(x, [])
+            if isinstance(c, ExprCall) and isinstance(getattr(c.func, "value", None), ExprHierarchical)]
+
+
+@pytest.mark.parametrize("n, dim, port", [
+    (1, None, "[N]"), (2, None, "[N]"), (3, None, "[N]"), (2, "5:4", "[N]"), (2, None, "[1:0]")])
+def test_gform_channel_array(n, dim, port):
+    """An endpoint for each element; an action for each input that is there, on its own channel."""
+    comp, errs = _amap(n, dim, [("i [N]", "i " + port)])
+    assert errs == []
+    names = [f"i[{k}]" for k in range(n)]
+    assert sorted(e.name for e in comp.api_endpoints) == [*names, "o"]
+    acts = [s for s in comp.proc_blocks[0].body if type(s).__name__ == "StmtIf"]
+    assert [a.pragmas["fw_action"] for a in acts] == [f"take{k}" for k in range(n)]
+    for k, a in enumerate(acts):
+        # the guard has no `k < N` left, only the two channels
+        assert sorted(_calls_in(a.test)) == [(names[k], "has"), ("o", "room")]
+        assert not [x for x in _walk(a.test, []) if type(x).__name__ == "ExprConstant"]
+        used = _calls_in(a.body)
+        assert {(names[k], "item"), (names[k], "pop"), ("o", "load")} <= set(used)
+        if k != 1:
+            assert {c for c, _ in used} == {names[k], "o"}
+
+
+@pytest.mark.parametrize("port, dim, zero", [
+    ("[2]", "[2]", "a[0]"), ("[2]", "[5:4]", "a[5]"), ("[1:0]", "[2]", "a[1]"),
+    ("[1:0]", "[5:4]", "a[4]"), ("[0:1]", "[4:5]", "a[4]")])
+def test_port_elements_left_to_left(port, dim, zero):
+    """The element behind ``i[0]``: the leftmost of the port is the leftmost of the array."""
+    from zuspec.fe.sv.module_mapper import port_elements
+    c = pyslang.ast.Compilation()
+    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(
+        RV_G + ARR.replace("i [N]", "i " + port).replace("[DIM]", dim).replace("NN", "2"), "m.sv"))
+    top = next(t for t in c.getRoot().topInstances if t.name == "top")
+    u = next(m for m in top.body if m.name == "u")
+    els = port_elements(u, next(m for m in u.body if m.name == "i"))
+    assert [n for n, _ in els] == ["i[0]", "i[1]"]
+    assert els[0][1].hierarchicalPath == "top." + zero
+
+
+def test_gform_bits_of_a_vector():
+    """A vector assigned bit by bit is its drivers side by side, the highest bit first."""
+    from zuspec.ir.core.expr import ExprConcat
+    comp, errs = _amap(3)
+    assert errs == []
+    act = [s for s in comp.proc_blocks[0].body if type(s).__name__ == "StmtIf"][1]      # `^has`
+    (v,) = [x for x in _walk(act, []) if isinstance(x, ExprConcat)]
+    assert _calls_in(v.values) == [("i[2]", "has"), ("i[1]", "has"), ("i[0]", "has")]
+
+
+@pytest.mark.parametrize("edits, text", [
+    ([("assign has[k] = i[k].has;", "if (k > 0) assign has[k] = i[k].has;")], "each bit needs one 'assign'"),
+    ([("assign has[k] = i[k].has;", "assign has[k] = i[k].has; bit v;")], "a Variable in a generate block"),
+    ([("assign has[k] = i[k].has;", "assign has[k] = i[k].has; bit v; always_ff @(posedge clk) v <= 1;")],
+     "a ProceduralBlock in a generate block"),
+])
+def test_gform_array_refused(edits, text):
+    _, errs = _amap(2, None, edits)
+    assert any(text in e for e in errs), errs
+
+
+def test_pform_channel_array_is_refused():
+    _, errs = _gmap('''
+module eng (input logic clk, input logic rst, rv_if.cons i [2], rv_if.prod o);
+  always begin
+    i[0].pop();
+  end
+endmodule
+module top (input logic clk, rst);
+  rv_if #(.T(logic [7:0])) a [2] (clk, rst);
+  rv_if #(.T(logic [7:0])) o (clk, rst);
+  eng u (.clk, .rst, .i(a), .o(o));
+endmodule
+''')
+    assert any("an array of channels at a P-form module" in e for e in errs), errs
