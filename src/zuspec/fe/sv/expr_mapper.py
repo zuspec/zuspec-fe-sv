@@ -65,6 +65,9 @@ class ExprMapper:
         #: Called with each unpacked-array parameter an expression names
         #: (a package's ``localparam`` table), which maps to ``ExprRefParam``.
         self.on_param = None
+        #: A :class:`~zuspec.fe.sv.source_loc.SourceLoc`; when set, each IR
+        #: node and error gets the position of its source. None: no positions.
+        self.locs = None
 
     def set_field_context(self, field_map: dict) -> None:
         """Set the field name→index map used to resolve ClassProperty references."""
@@ -79,6 +82,11 @@ class ExprMapper:
         Returns:
             Zuspec IR Expr or None on error
         """
+        if self.locs is None:
+            return self._map_expression(sv_expr)
+        return self.locs.mapped(sv_expr, self._map_expression, self.error_reporter)
+
+    def _map_expression(self, sv_expr) -> Optional[Expr]:
         if sv_expr is None:
             return None
         

@@ -52,6 +52,7 @@ from typing import Callable, List, Optional
 from types import SimpleNamespace
 import pyslang
 
+from zuspec.ir.core.base import Loc
 from zuspec.ir.core.data_type import DataTypeComponent
 from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCall, ExprConstant,
                                  ExprHierarchical, ExprRefLocal, ExprUnary, BinOp, UnaryOp,
@@ -62,6 +63,7 @@ from zuspec.ir.core.stmt import StmtIf, StmtWhile
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
 from zuspec.fe.sv.proc_mapper import ProcMapper
+from zuspec.fe.sv.source_loc import SourceLoc
 
 _SK = pyslang.ast.SymbolKind
 _STK = pyslang.ast.StatementKind
@@ -122,10 +124,35 @@ class ModuleMapper:
         self.reporter = reporter or ErrorReporter()
         self.config = config or SVToZuspecConfig()
 
-    def _err(self, where: str, msg: str) -> None:
-        self.reporter.error(f"FW-E-PFORM: {where}: {msg}")
+    def _err(self, where: str, msg: str, loc=None) -> None:
+        self.reporter.error(f"FW-E-PFORM: {where}: {msg}", *(
+            (loc.file, loc.line, loc.pos) if loc is not None else ()))
+
+    def _errs(self, where: str, errors, pb) -> None:
+        """The errors of mapping process *pb*, each where it was found."""
+        self._locs.fill_errors(errors, self._locs.at(pb.location))
+        for e in errors:
+            self._err(where, e.message, Loc(e.file_path, e.line, e.column)
+                      if e.line is not None else None)
+
+    def _state_decls(self, pm, state) -> list:
+        """The module's variables as declarations."""
+        decls = []
+        for v in state:
+            d = pm._sm._map_var_decl(SimpleNamespace(symbol=v))
+            if d is not None:
+                self._locs.fill(d, self._locs.at(v.location))
+                decls.append(d)
+        return decls
 
     def map(self, inst, name: Optional[str] = None) -> Optional[DataTypeComponent]:
+        self._locs = SourceLoc(inst.body.compilation.sourceManager)
+        comp = self._map(inst, name)
+        if comp is not None:
+            comp.loc = self._locs.at(inst.definition.location)
+        return comp
+
+    def _map(self, inst, name: Optional[str]) -> Optional[DataTypeComponent]:
         mod = inst.definition.name
         body = inst.body
         eps: List[ApiEndpoint] = []
@@ -149,6 +176,7 @@ class ModuleMapper:
                 eps.append(ApiEndpoint(name=m.name, kind="port", api=api,
                                        api_params={"T": self.type_fn(t)},
                                        api_scope=STD_SCOPE))
+                eps[-1].loc = self._locs.at(m.location)
                 ifports[m.name] = (meths, G_MODPORTS[m.modport])
             elif k == _SK.Port:
                 if m.name not in CLOCK_RESET:
@@ -206,23 +234,24 @@ class ModuleMapper:
         pm = ProcMapper(config=self.config, reporter=rep, fields={}, emit=True,
                         type_fn=self.type_fn, lower_run=True)
         pm._em.error_reporter = pm._sm.error_reporter = rep
+        pm._em.locs = self._locs
         pm._aliases, pm._ifports = {}, dict(ifports)
         try:
-            decls = [d for d in (pm._sm._map_var_decl(SimpleNamespace(symbol=v))
-                                 for v in state) if d is not None]
+            decls = self._state_decls(pm, state)
             decls += pm._sm.map_statements(stmts[:n])
             loop = pm._sm.map_statements(stmts[n:])
         except Exception as e:      # an unmapped construct
             rep.error(str(e))
-        for e in rep.errors:
-            self._err(f"{mod}: always", e.message)
+        self._errs(f"{mod}: always", rep.errors, pb)
         if rep.has_errors():
             return None
         body = decls + [StmtWhile(test=ExprConstant(value=True), body=loop, orelse=[])]
+        loc = self._locs.at(pb.location)
+        self._locs.fill(body, loc)
         calls: List[PortCall] = []
         _calls(body, calls)
         calls = [c for c in calls if c.path[0] in ifports]
-        return ProcBlock(name="run", kind=ProcKind.TASK, func="run", body=body, args=[],
+        return ProcBlock(name="run", kind=ProcKind.TASK, func="run", body=body, args=[], loc=loc,
                          writes=[], reads=[], xing_uses=[], port_calls=calls, lower=True)
 
     # -- G-form ---------------------------------------------------------
@@ -265,11 +294,11 @@ class ModuleMapper:
         pm = ProcMapper(config=self.config, reporter=rep, fields={}, emit=True,
                         type_fn=self.type_fn, lower_run=True)
         pm._em.error_reporter = pm._sm.error_reporter = rep
+        pm._em.locs = self._locs
         pm._aliases, pm._ifports, pm._subst = {}, dict(ifports), subst
         decls, reset, body = [], [], []
         try:
-            decls = [d for d in (pm._sm._map_var_decl(SimpleNamespace(symbol=v))
-                                 for v in state) if d is not None]
+            decls = self._state_decls(pm, state)
             if reset_s is not None:
                 reset = pm._sm.map_statements([reset_s])
             for a in _flat(acts):
@@ -290,14 +319,14 @@ class ModuleMapper:
             rep.error(str(e))
         if not rep.has_errors() and _uses_rst(body):
             rep.error("rst read outside the reset branch and the guards' leading '!rst &&'")
-        for e in rep.errors:
-            self._err(f"{mod}: always_ff", e.message)
+        self._errs(f"{mod}: always_ff", rep.errors, pb)
         if rep.has_errors():
             return None, [], []
         calls: List[PortCall] = []
         _calls(body, calls)
         calls = [c for c in calls if c.path[0] in ifports]
         blk = ProcBlock(name="actions", kind=ProcKind.STEP, body=decls + body,
+                        loc=self._locs.at(pb.location),
                         reset_body=reset, writes=[], reads=[], xing_uses=[],
                         port_calls=calls)
         return blk, pm.funcs, getattr(pm, "consts", [])
@@ -338,12 +367,12 @@ def _strip_not_rst(e):
     if isinstance(e, ExprBool) and e.op == BoolOp.And and e.values:
         if _not_rst(e.values[0]):
             rest = e.values[1:]
-            return rest[0] if len(rest) == 1 else ExprBool(op=e.op, values=rest)
-        return ExprBool(op=e.op, values=[_strip_not_rst(e.values[0])] + e.values[1:])
+            return rest[0] if len(rest) == 1 else ExprBool(op=e.op, values=rest, loc=e.loc)
+        return ExprBool(op=e.op, values=[_strip_not_rst(e.values[0])] + e.values[1:], loc=e.loc)
     if isinstance(e, ExprBin) and e.op == BinOp.And:
         if _not_rst(e.lhs):
             return e.rhs
-        return ExprBin(lhs=_strip_not_rst(e.lhs), op=e.op, rhs=e.rhs)
+        return ExprBin(lhs=_strip_not_rst(e.lhs), op=e.op, rhs=e.rhs, loc=e.loc)
     return e
 
 

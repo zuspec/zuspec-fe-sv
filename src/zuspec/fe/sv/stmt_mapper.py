@@ -80,7 +80,11 @@ class StmtMapper:
         Returns:
             Zuspec IR Stmt or None on error
         """
-        ret = self._map_statement(sv_stmt)
+        locs = self.expr_mapper.locs
+        if locs is None:
+            ret = self._map_statement(sv_stmt)
+        else:
+            ret = locs.mapped(sv_stmt, self._map_statement, self.error_reporter)
         if ret is not None and not isinstance(ret, list):
             from zuspec.fe.sv.function_mapper import syntax_attributes
             anns = syntax_attributes(getattr(sv_stmt, "syntax", None))

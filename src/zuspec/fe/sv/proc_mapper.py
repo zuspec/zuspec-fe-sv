@@ -444,7 +444,7 @@ class _ProcExprMapper(ExprMapper):
         super().__init__(config, reporter)
         self._owner = owner
 
-    def map_expression(self, sv_expr):
+    def _map_expression(self, sv_expr):
         o = self._owner
         if o._ifports and sv_expr is not None:
             k = getattr(sv_expr, "kind", None)
@@ -458,7 +458,7 @@ class _ProcExprMapper(ExprMapper):
                     and sv_expr.syntax is not None:
                 prev, self._hv_syntax = getattr(self, "_hv_syntax", None), sv_expr.syntax
                 try:
-                    return super().map_expression(sv_expr)
+                    return super()._map_expression(sv_expr)
                 finally:
                     self._hv_syntax = prev
             elif k == _EK.HierarchicalValue:
@@ -477,7 +477,7 @@ class _ProcExprMapper(ExprMapper):
                         return None
                     return ExprCall(func=ExprAttribute(value=ExprHierarchical(
                         elements=[ExprHierarchicalElem(name=rcv)]), attr=name), args=[])
-        return super().map_expression(sv_expr)
+        return super()._map_expression(sv_expr)
 
     def _args(self, sv_expr):
         args = []
@@ -840,6 +840,8 @@ class ProcMapper:
                 self.reporter.error(f"function {name}: unsupported return type {sub.returnType}")
             self.funcs.append(Function(name=name, args=Arguments(args=args), body=body,
                                        returns=ret))
+            if self._em.locs is not None:
+                self.funcs[-1].loc = self._em.locs.at(sub.location)
         self._writes, self._aliases = saved
         self.consts = []
         tf = self._sm.type_fn

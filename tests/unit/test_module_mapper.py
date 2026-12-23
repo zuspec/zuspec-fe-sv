@@ -6,8 +6,9 @@ import pytest
 
 from zuspec.fe.sv.module_mapper import ModuleMapper
 from zuspec.ir.core.data_type import DataTypeInt, DataTypeRef
+from zuspec.ir.core.expr import Expr
 from zuspec.ir.core.proc_block import ProcKind
-from zuspec.ir.core.stmt import StmtWhile
+from zuspec.ir.core.stmt import Stmt, StmtAssign, StmtExpr, StmtIf, StmtWhile
 
 _SK = pyslang.ast.SymbolKind
 
@@ -70,14 +71,19 @@ def _type_fn(t):
     return DataTypeInt(bits=t.bitWidth, signed=t.isSigned)
 
 
-def _map(src, x=""):
+def _compile(src, x=""):
+    """The compilation of *src* and the instance ``u`` in its top module."""
     c = pyslang.ast.Compilation()
     c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(RV_IF, "rv_if.sv"))
     c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(src.replace("{X}", x), "m.sv"))
     errs = [d for d in c.getAllDiagnostics() if d.isError()]
     assert not errs, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errs)
     top = next(t for t in c.getRoot().topInstances if t.name == "top")
-    inst = next(m for m in top.body if m.kind == _SK.Instance and m.name == "u")
+    return c, next(m for m in top.body if m.kind == _SK.Instance and m.name == "u")
+
+
+def _map(src, x=""):
+    c, inst = _compile(src, x)
     mm = ModuleMapper(_type_fn)
     return mm.map(inst), [e.message for e in mm.reporter.errors]
 
@@ -236,3 +242,76 @@ def test_gform_rst_in_action_is_error():
     comp, errs = _gmap(_wrap(src))
     assert comp is None
     assert any("rst read" in e for e in errs)
+
+
+# -- source positions ---------------------------------------------------
+
+def _nodes(x):
+    if isinstance(x, (list, tuple)):
+        for y in x:
+            yield from _nodes(y)
+    elif hasattr(x, "__dataclass_fields__"):
+        if isinstance(x, (Expr, Stmt)):
+            yield x
+        for f in x.__dataclass_fields__:
+            if f != "loc":
+                yield from _nodes(getattr(x, f))
+
+
+def _at(src, text, nth=0):
+    """(file, line, column) of *text* in *src*."""
+    i = -1
+    for _ in range(nth + 1):
+        i = src.index(text, i + 1)
+    return ("m.sv", src.count("\n", 0, i) + 1, i - src.rfind("\n", 0, i))
+
+
+def _pos(n):
+    return (n.loc.file, n.loc.line, n.loc.pos)
+
+
+def test_pform_locs():
+    src = _wrap(GOOD)
+    comp, errs = _map(src)
+    assert errs == []
+    (blk,) = comp.proc_blocks
+    assert all(n.loc is not None for n in _nodes(blk.body))
+    assert _pos(blk) == _pos(blk.body[-1]) == _at(src, "always begin")
+    loop = blk.body[-1].body
+    assert _pos(loop[0]) == _at(src, "desc.get(d)")
+    assert _pos(loop[1]) == _at(src, "x = d.a")
+    assert _pos(loop[1].value) == _at(src, "d.a;")
+    puts = [n for n in _nodes(loop) if isinstance(n, StmtExpr) and _pos(n) == _at(src, "out.put(x)")]
+    assert len(puts) == 1
+    assert {e.name: _pos(e) for e in comp.api_endpoints}["desc"] == _at(src, "desc, rv_if")
+
+
+def test_gform_locs():
+    src = _wrap(GMOD)
+    comp, errs = _gmap(src)
+    assert errs == []
+    (blk,) = comp.proc_blocks
+    assert all(n.loc is not None for n in _nodes([blk.body, blk.reset_body]))
+    beat = next(s for s in blk.body
+                if isinstance(s, StmtIf) and s.pragmas.get("fw_action") == "beat")
+    line = next(i for i, t in enumerate(src.split("\n"), 1) if "begin : beat" in t)
+    assert beat.loc.file == "m.sv" and beat.loc.line == line
+
+
+def test_macro_loc_is_the_use():
+    src = _wrap(GOOD.replace("x = x + 8'd1;", "`INC(x)"))
+    comp, errs = _map("`define INC(v) v = v + 8'd1;\n" + src)
+    assert errs == []
+    want = _at("`define INC(v) v = v + 8'd1;\n" + src, "`INC(x)")
+    assert any(isinstance(n, StmtAssign) and _pos(n) == want
+               for n in _nodes(comp.proc_blocks))
+
+
+def test_unsupported_construct_names_its_line():
+    src = _wrap(GOOD.replace("x = d.a;", "x = d.a;\n    x = {<<{x}};"))
+    c, inst = _compile(src)
+    mm = ModuleMapper(_type_fn)
+    assert mm.map(inst) is None
+    e = mm.reporter.errors[0]
+    assert (e.file_path, e.line, e.column) == _at(src, "{<<{x}}")
+    assert "m.sv:%d:" % e.line in str(e)
