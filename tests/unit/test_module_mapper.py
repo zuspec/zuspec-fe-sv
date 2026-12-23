@@ -462,3 +462,12 @@ def test_gform_array(dim, size):
     assert errs == []
     (d,) = [s.ir_type for s in comp.proc_blocks[0].body if getattr(getattr(s, "target", None), "name", "") == "mem"]
     assert isinstance(d, DataTypeArray) and d.size == size and d.element_type.bits == 8
+
+
+@pytest.mark.parametrize("mark, marked", [
+    ("", False), ("(* fw_choice *)", True), ("(* keep, fw_choice = 1 *)", True),
+    ("(* fw_choice = 0 *)", False), ("(* fw_chioce *)", False)])
+def test_gform_choice_mark(mark, marked):
+    comp, errs = _gmap(_wrap(GMOD.replace("module eng", mark + " module eng")))
+    assert errs == []
+    assert comp.proc_blocks[0].pragmas == ({"fw_choice": True} if marked else {})

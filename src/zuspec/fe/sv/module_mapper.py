@@ -45,6 +45,9 @@ the input of the ``guarded_to_task`` pass (scoping §4):
   an ``assign``ed variable and an initialized ``wire`` are substituted at
   their uses; the module's functions go to ``proc_funcs``.
 
+``(* fw_choice *)`` before ``module`` says that the module's result may depend
+on when items arrive (an arbiter): ``pragmas['fw_choice']`` of its block.
+
 Parameters and localparams are folded: the module is mapped as an
 elaborated instance (pyslang ``InstanceSymbol``)."""
 from typing import Callable, List, Optional
@@ -73,6 +76,8 @@ RV_MODPORTS = {"cons": ("fw_get_if", frozenset({"get"})),
                "prod": ("fw_put_if", frozenset({"put"}))}
 RV_IF = "rv_if"
 STD_SCOPE = "fw_hdl_std_pkg"
+#: The attribute of a module whose result may depend on time.
+CHOICE = "fw_choice"
 CLOCK_RESET = ("clk", "rst")
 #: rv_if modport -> the G-form (non-blocking) API usable on it
 G_MODPORTS = {"cons": frozenset({"has", "item", "pop"}),
@@ -170,6 +175,9 @@ class ModuleMapper:
         comp = self._map(inst, name)
         if comp is not None:
             comp.loc = self._locs.at(inst.definition.location)
+            if _marked(inst, CHOICE):
+                for blk in comp.proc_blocks:
+                    blk.pragmas[CHOICE] = True
         return comp
 
     def _map(self, inst, name: Optional[str]) -> Optional[DataTypeComponent]:
@@ -363,6 +371,12 @@ class ModuleMapper:
                         reset_body=reset, writes=[], reads=[], xing_uses=[],
                         port_calls=calls)
         return blk, pm.funcs, getattr(pm, "consts", [])
+
+
+def _marked(inst, name: str) -> bool:
+    """Whether the module has the attribute ``(* name *)``, and not ``= 0``."""
+    return any(a.name == name and a.value.isTrue()
+               for a in inst.body.compilation.getAttributes(inst.definition))
 
 
 def _is_rst(e) -> bool:
