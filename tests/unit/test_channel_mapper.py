@@ -63,19 +63,19 @@ PINS = '''
 '''
 
 
-def _map(body, pins=PINS, raw=False):
+def _map(body, pins=PINS, raw=False, simulation=False, lib=LIB):
     """(channels by name, reporter) of a top with input pins ``i_*`` and
     output pins ``o_*``. The rv_ifs of *body* are declared first, unless it is *raw*."""
     if not raw:
         items = [x.strip() + ";\n" for x in body.split(";") if x.strip()]
         body = "".join(sorted(items, key=lambda x: not x.startswith("rv_if")))
-    text = LIB + ('module top (input logic clk, rst, i_v, o_r, input byte i_d,\n'
+    text = lib + ('module top (input logic clk, rst, i_v, o_r, input byte i_d,\n'
                   '  output logic i_r, o_v, output byte o_d);\n' + body + pins + 'endmodule\n')
     c = pyslang.ast.Compilation()
     c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(
         text, pyslang.SourceManager(), "t.sv", "t.sv"))
     assert not [str(d.code) for d in c.getAllDiagnostics() if d.isError()]
-    m = ChannelMapper(lambda t: DataTypeInt(bits=t.bitWidth, signed=t.isSigned))
+    m = ChannelMapper(lambda t: DataTypeInt(bits=t.bitWidth, signed=t.isSigned), simulation=simulation)
     top = next(t for t in c.getRoot().topInstances if t.name == "top")
     r = m.map(top)
     return (None if r is None else {ch.name: ch for ch in r}), m.reporter, text
@@ -287,3 +287,54 @@ def test_a_refused_part_is_named_with_its_library_and_nothing_else(tmp_path):
     assert chans is None
     (e,) = cm.reporter.errors
     assert "top.ch1: module chan of library other is neither an engine nor a slot" in str(e)
+
+
+MODEL = """
+module quick (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y, rv_if.prod req, rv_if.cons ans);
+  int n;
+  %s
+  eng e (.clk, .rst, .x(x), .y(y));
+endmodule
+module over (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y, rv_if.prod req, rv_if.cons ans);
+  quick q (.*);
+endmodule
+"""
+
+
+def _map_model(inside, simulation=True, req=".T(byte)"):
+    """A model with two unused ports, below another level, in the place of a detailed part."""
+    return _map(f"""{IO}
+      rv_if #({req}) p (clk, rst); rv_if #(.T(byte), .BUF(2)) q (clk, rst);
+      over m (.clk, .rst, .x(i), .y(o), .req(p), .ans(q)); eng s (.clk, .rst, .x(p), .y(q));""",
+                simulation=simulation, lib=LIB + MODEL % inside)
+
+
+def test_a_model_may_leave_ports_unused_and_have_initial_blocks():
+    ch, rep, _ = _map_model('initial n = 3; initial if (n > 4) $fatal(1, "no");')
+    assert not rep.errors
+    assert _ends(ch) == {"i": (None, "m.q.e", 2), "o": ("m.q.e", None, 4),
+                         "p": ("m.q", "s", 2), "q": ("s", "m.q", 4)}
+    idle = {n: (c.producer.idle, c.consumer.idle) for n, c in ch.items() if c.producer.idle or c.consumer.idle}
+    assert idle == {"p": (True, False), "q": (False, True)}
+    assert (ch["p"].producer.port, ch["q"].consumer.port) == ("req", "ans")
+    assert not ch["p"].producer.is_pins
+
+
+@pytest.mark.parametrize("inside, more, msg", [
+    ("", dict(simulation=False), "no producer"),
+    ("initial n = 3;", dict(simulation=False), "does something itself"),
+    ("initial begin #1 n = 3; end", {}, "does something itself"),
+    ("initial if (n == 0) @(posedge clk) n = 3;", {}, "does something itself"),
+    ("task t(); #1 n = 3; endtask initial t();", {}, "does something itself"),
+    ("always_ff @(posedge clk) n <= 3;", {}, "does something itself"),
+    ("", dict(req=".T(byte), .PUT_TASK(0)"), "PUT_TASK is 0"),
+])
+def test_what_a_model_may_not(inside, more, msg):
+    ch, rep, _ = _map_model(inside, **more)
+    assert ch is None
+    assert any(msg in e.message for e in rep.errors), [e.message for e in rep.errors]
+
+
+def test_an_end_that_nothing_is_connected_to_is_no_idle_end():
+    ch, rep, _ = _map(TWO % ("m", "m") + "rv_if #(.T(byte)) m (clk, rst); rv_if #(.T(byte)) v (clk, rst);", simulation=True)
+    assert ch is None and any("no producer" in e.message for e in rep.errors)

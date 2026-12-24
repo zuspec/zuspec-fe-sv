@@ -21,7 +21,16 @@ engine that uses it, however many interface ports it is passed through.
 
 ``rv_if`` and ``rv_slot`` are library primitives: they are known by name, and
 their bodies are not looked at. An end that is not one of these is refused,
-with its source position, rather than given a capacity that is a guess."""
+with its source position, rather than given a capacity that is a guess.
+
+With ``simulation=True``, for a model that is run and not made into hardware, a
+level may also
+
+- leave an interface port unused, as a simple model with the ports of a detailed
+  one does: the channel's end is there and ``idle``;
+- have ``initial`` blocks that do not wait. They are left out: what they work
+  out reaches an engine only at a plain input, which the user of the model sets
+  (``ModuleMapper(inputs=True)``)."""
 from typing import Callable, Dict, List, Optional
 
 import pyslang
@@ -32,6 +41,7 @@ from zuspec.fe.sv.module_mapper import RV_IF, RV_MODPORTS, port_elements
 from zuspec.fe.sv.source_loc import SourceLoc
 
 _SK = pyslang.ast.SymbolKind
+_ST = pyslang.ast.StatementKind
 RV_SLOT = "rv_slot"
 _ROLES = ("valid", "ready", "data")
 #: What a module that only wraps a slot may have in it.
@@ -55,6 +65,7 @@ class _Net:
         t = par.get("T")
         self.item = t.targetType.type if t is not None and t.kind == _SK.TypeParameter else None
         self.ends = {"prod": [], "cons": []}    # (instance symbol, port name, slot?)
+        self.levels = {"prod": [], "cons": []}  # (instance symbol, port name) of the levels it is passed to
         self.pins: Dict[str, str] = {}
         self.pin_side: Dict[str, str] = {}
 
@@ -103,6 +114,21 @@ def _module(inst) -> str:
     return f"module {d.name}" + (f" of library {lib.name}" if lib and lib.name != "work" else "")
 
 
+def _waits(block) -> bool:
+    """Can the procedural *block* take time, or call a task, which could?"""
+    found = []
+
+    def visit(n):
+        if n.kind in (_ST.Timed, _ST.Wait, _ST.WaitFork, _ST.WaitOrder):
+            found.append(n)
+        elif n.kind == pyslang.ast.ExpressionKind.Call and not n.isSystemCall \
+                and n.subroutineKind == pyslang.ast.SubroutineKind.Task:
+            found.append(n)
+
+    block.body.visit(visit)
+    return bool(found)
+
+
 def _is_slot(inst) -> bool:
     if inst.definition.name == RV_SLOT:
         return True
@@ -118,8 +144,10 @@ class ChannelMapper:
     After ``map``, ``instances`` has the instance symbol of each engine by the
     name that ``ChannelEnd.inst`` gives it."""
 
-    def __init__(self, type_fn: Callable, reporter: Optional[ErrorReporter] = None):
+    def __init__(self, type_fn: Callable, reporter: Optional[ErrorReporter] = None,
+                 simulation: bool = False):
         self.type_fn = type_fn
+        self.simulation = simulation
         self.reporter = reporter or ErrorReporter()
         self.instances: Dict[str, object] = {}
 
@@ -145,6 +173,8 @@ class ChannelMapper:
         if len(self.reporter.errors) > n:
             return None         # without the refused parts each of their channels would lack an end
         slots = self._ends(parts, nets)
+        if self.simulation:
+            self._levels(top, nets)
         self._pins(top, nets)
         out = [self._chan(net, nets, slots) for net in nets.values()
                if not any(e[2] for e in net.ends["prod"])]
@@ -176,6 +206,9 @@ class ChannelMapper:
         """Does *inst*, which has instances inside, only connect them? If not,
         that is an error: what it does itself would be lost."""
         for m in _members(inst.body):
+            if self.simulation and m.kind == _SK.ProceduralBlock and not _waits(m) \
+                    and m.procedureKind == pyslang.ast.ProceduralBlockKind.Initial:
+                continue
             if m.kind not in _LEVEL or getattr(m, "initializer", None) is not None \
                     and m.kind in (_SK.Net, _SK.Variable):
                 self._err(inst, f"{_module(inst)} is neither an engine nor a slot: it has "
@@ -222,6 +255,19 @@ class ChannelMapper:
                 links[at["cons"].name] = at["prod"].name
         return links
 
+    def _levels(self, inst, nets) -> None:
+        """Records at each net the levels it is passed to, the innermost last."""
+        for m in _insts(inst):
+            if m.definition.name == RV_IF or _is_slot(m) or not _insts(m):
+                continue
+            for p in m.body:
+                if p.kind == _SK.InterfacePort and p.modport in RV_MODPORTS:
+                    for name, ch in port_elements(m, p):
+                        net = nets.get(self._name(ch)) if ch is not None else None
+                        if net is not None:
+                            net.levels[p.modport].append((m, name))
+            self._levels(m, nets)
+
     def _pins(self, top, nets) -> None:
         """Finds the ports of the top that ``assign``s connect to a net."""
         ports = {f"{top.hierarchicalPath}.{m.name}": m.name for m in top.body
@@ -253,7 +299,8 @@ class ChannelMapper:
         if got and pins:
             self._err(net.sym, f"both {self._name(got[0][0])}.{got[0][1]} and pins are its {word}")
             return None
-        if not got and len(pins) != len(_ROLES):
+        idle = net.levels[side][-1] if net.levels[side] and not got and not pins else None
+        if not got and not idle and len(pins) != len(_ROLES):
             miss = [r for r in _ROLES if r not in pins]
             self._err(net.sym, f"no {word}: no instance, and no pin assigned by name to "
                       f"its {', '.join(miss)}")
@@ -261,11 +308,13 @@ class ChannelMapper:
         # The buffer is in the rv_if, behind the task: an engine needs it, and
         # a slot or the pins would drive the same signals.
         param = {"prod": "PUT_TASK", "cons": "GET_TASK"}[side]
-        engine = bool(got) and not got[0][2]
+        engine = bool(got) and not got[0][2] or bool(idle)
         if bool(net.params[param]) != engine:
             self._err(net.sym, f"{param} is {net.params[param]}, but its {word} is "
                       + ("an engine" if engine else "a slot" if got else "at the pins"))
             return None
+        if idle:
+            return ChannelEnd(inst=self._name(idle[0]), port=idle[1], idle=True)
         if got:
             return ChannelEnd(inst=self._name(got[0][0]), port=got[0][1])
         return ChannelEnd(pins=pins)
