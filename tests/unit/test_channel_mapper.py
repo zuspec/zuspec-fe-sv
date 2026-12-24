@@ -149,7 +149,7 @@ M = "rv_if #(.T(byte)) m (clk, rst); "
       rv_slot #(byte) s0 (.clk, .rst, .i(p), .o(q));
       rv_slot #(byte) s1 (.clk, .rst, .i(q), .o(p));''', PINS, "p", "a ring of slots"),
     (TWO % ("m", "m") + M + "rv_if #(.T(byte)) v [2] (clk, rst);", PINS, "v[0]", "no producer"),
-    (IO + "busy d (.clk, .rst, .x(i), .y(o));", PINS, "d", "neither an engine nor a slot"),
+    (IO + "busy d (.clk, .rst, .x(i), .y(o));", PINS, "d", "module busy is neither an engine nor a slot"),
     (IO + "gated d (.clk, .rst, .x(i), .y(o));", PINS, "d.e", "port rst is not connected to a plain"),
     (IO + "deep d (.clk, .rst, .x(i), .y(o)); src c (.clk, .rst, .y(o));", PINS, "o",
      "2 producers: d.b.y, c.y"),
@@ -233,3 +233,57 @@ def test_an_rv_if_that_does_not_say_what_it_holds():
     m = ChannelMapper(lambda t: None)
     assert m.map(c.getRoot().topInstances[0]) is None
     assert "without BUF, PUT_TASK, GET_TASK" in m.reporter.errors[0].message
+
+
+def _from_libraries(tmp_path, ch1):
+    """Two channels of module `chan`; a `config` takes ch1 from library ``ch1``. In `ours` it is an
+    engine or a level, in `other` something that can't be mapped."""
+    work = LIB + """
+module top (input logic clk, input logic rst);
+  rv_if #(.T(byte)) a (clk, rst), b (clk, rst), c (clk, rst), d (clk, rst);
+  src s0 (.clk, .rst, .y(a)); src s1 (.clk, .rst, .y(c));
+  sink k0 (.clk, .rst, .x(b)); sink k1 (.clk, .rst, .x(d));
+  chan ch0 (.clk, .rst, .x(a), .y(b)); chan ch1 (.clk, .rst, .x(c), .y(d));
+endmodule"""
+    head = "module chan (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);"
+    core = "endmodule\nmodule core (input logic clk, input logic rst, rv_if.cons x, rv_if.prod y);"
+    ff = "  always_ff @(posedge clk) begin end"
+    files = {
+        "work": work, "ours": f"{head}\n{ff}\nendmodule",
+        "level": f"{head}\n  core e (.*);\n{core}\n{ff}\nendmodule",
+        "other": f"{head}\n  core e (.*);\n  logic n; always_ff @(posedge clk) n <= x.valid;\n{core}\n{ff}\nendmodule",
+        "pick": f"config pick; design work.top; cell rv_if use work.rv_if; cell chan use ours.chan;"
+                f" instance top.ch1 use {ch1}.chan; endconfig"}
+    opts = pyslang.ast.CompilationOptions()
+    opts.topModules = {"pick"}
+    bag, sm = pyslang.Bag([opts]), pyslang.SourceManager()
+    loader = pyslang.driver.SourceLoader(sm)
+    for n, text in files.items():
+        f = tmp_path / f"{n}.sv"
+        f.write_text(text)
+        if n in ("work", "pick"):
+            loader.addFiles(str(f))
+        else:
+            loader.addLibraryFiles(n, str(f))
+    c = pyslang.ast.Compilation(bag)
+    for t in loader.loadAndParseSources(bag):
+        c.addSyntaxTree(t)
+    assert not [d for d in c.getAllDiagnostics() if d.isError()]
+    cm = ChannelMapper(lambda t: DataTypeInt(bits=t.bitWidth, signed=False))
+    # the libraries belong to the loader
+    return cm.map(c.getRoot().topInstances[0]), cm, (c, sm, loader)
+
+
+@pytest.mark.parametrize("lib, names", [("ours", {"ch0", "ch1"}), ("level", {"ch0", "ch1.e"})])
+def test_each_instance_is_the_module_that_a_config_chose(tmp_path, lib, names):
+    chans, cm, keep = _from_libraries(tmp_path, lib)
+    assert len(chans) == 4
+    assert {n for n in cm.instances if n.startswith("ch")} == names
+    assert {m.definition.sourceLibrary.name for n, m in cm.instances.items() if n.startswith("ch")} == {"ours", lib}
+
+
+def test_a_refused_part_is_named_with_its_library_and_nothing_else(tmp_path):
+    chans, cm, keep = _from_libraries(tmp_path, "other")
+    assert chans is None
+    (e,) = cm.reporter.errors
+    assert "top.ch1: module chan of library other is neither an engine nor a slot" in str(e)

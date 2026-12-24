@@ -96,6 +96,13 @@ def _plain(e):
     return e
 
 
+def _module(inst) -> str:
+    """The module of *inst*, with its library if a `config` may have chosen it."""
+    d = inst.definition
+    lib = getattr(d, "sourceLibrary", None)
+    return f"module {d.name}" + (f" of library {lib.name}" if lib and lib.name != "work" else "")
+
+
 def _is_slot(inst) -> bool:
     if inst.definition.name == RV_SLOT:
         return True
@@ -135,6 +142,8 @@ class ChannelMapper:
         n = len(self.reporter.errors)
         nets, parts = {}, []
         self._walk(top, nets, parts)
+        if len(self.reporter.errors) > n:
+            return None         # without the refused parts each of their channels would lack an end
         slots = self._ends(parts, nets)
         self._pins(top, nets)
         out = [self._chan(net, nets, slots) for net in nets.values()
@@ -169,8 +178,8 @@ class ChannelMapper:
         for m in _members(inst.body):
             if m.kind not in _LEVEL or getattr(m, "initializer", None) is not None \
                     and m.kind in (_SK.Net, _SK.Variable):
-                self._err(inst, "neither an engine nor a slot: it has instances inside, and "
-                          f"does something itself{self._line(m)}")
+                self._err(inst, f"{_module(inst)} is neither an engine nor a slot: it has "
+                          f"instances inside, and does something itself{self._line(m)}")
                 return False
             if m.kind != _SK.Instance:
                 continue
