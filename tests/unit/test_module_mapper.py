@@ -7,6 +7,7 @@ import pytest
 from zuspec.fe.sv.module_mapper import ModuleMapper
 from zuspec.ir.core.data_type import DataTypeInt, DataTypeRef
 from zuspec.ir.core.expr import Expr
+from zuspec.ir.core.fields import FieldInOut
 from zuspec.ir.core.proc_block import ProcKind
 from zuspec.ir.core.stmt import Stmt, StmtAssign, StmtExpr, StmtIf, StmtWhile
 
@@ -672,3 +673,79 @@ def test_pform_shared_object_refused(old, new, text):
     comp, errs = _map(_object_src(old, new))
     assert comp is None
     assert any(text in e for e in errs), errs
+
+
+def _inputs(old, new, x, inputs=True):
+    c, inst = _compile(_wrap(GOOD.replace("rv_if.prod out);", "rv_if.prod out, input bit [2:0] who, input tp::desc_t d0);")
+                             .replace(old, new), extra_ports=", input logic [2:0] w, output logic q"), x)
+    mm = ModuleMapper(_type_fn, inputs=inputs)
+    return mm.map(inst), [e.message for e in mm.reporter.errors]
+
+
+def test_pform_plain_inputs():
+    """Fields, for a caller that asks for them; no variables of the process."""
+    x = ", .who(3'd5), .d0('0)"
+    comp, errs = _inputs("x = d.a;", "x = d.a + 8'(who) + d0.a;", x)
+    assert errs == []
+    assert [(type(f), f.name, f.is_out) for f in comp.fields] == \
+        [(FieldInOut, "who", False), (FieldInOut, "d0", False)]
+    assert comp.fields[0].datatype == DataTypeInt(bits=3, signed=False)
+    assert isinstance(comp.fields[1].datatype, DataTypeRef)
+    names = {n.name for n in _nodes(comp.proc_blocks[0].body) if type(n).__name__ == "ExprRefLocal"}
+    assert {"who", "d0"} <= names
+    assert len(comp.proc_blocks[0].body) == 3       # no declaration for them
+    _, errs = _inputs("x = d.a;", "x = d.a;", x, inputs=False)
+    assert sum("pin port other than clk/rst" in e for e in errs) == 2
+
+
+def test_pform_other_pins_refused():
+    _, errs = _inputs("input bit [2:0] who", "output bit [2:0] who", ", .who(), .d0('0)")
+    assert any("eng.who" in e and "pin port" in e for e in errs), errs
+
+
+def test_gform_plain_input_refused():
+    c = pyslang.ast.Compilation()
+    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(
+        "module top (input logic clk, rst); eng u (.clk, .rst, .who(1'b1)); endmodule\n"
+        "module eng (input logic clk, input logic rst, input bit who);\n"
+        "bit n; always_ff @(posedge clk) if (rst) n <= 0; else begin if (who) begin : a n <= 1; end end\nendmodule"))
+    top = next(t for t in c.getRoot().topInstances)
+    mm = ModuleMapper(_type_fn, inputs=True)
+    mm.map(next(m for m in top.body if m.kind == _SK.Instance))
+    assert any("eng.who" in e.message for e in mm.reporter.errors)
+
+
+@pytest.mark.parametrize("expr", ["signed'(desc.item.a[3:0])", "signed'((desc.item.a))", "desc.item.a[3:0]"])
+def test_gform_item_in_a_cast(expr):
+    """The receiver of an item that is selected inside parentheses."""
+    src = GFORM_CAST.replace("@E@", expr)
+    c = pyslang.ast.Compilation()
+    c.addSyntaxTree(pyslang.syntax.SyntaxTree.fromText(src, "m.sv"))
+    errs = [d for d in c.getAllDiagnostics() if d.isError()]
+    assert not errs, pyslang.DiagnosticEngine.reportAll(c.sourceManager, errs)
+    u = next(m for m in c.getRoot().topInstances[0].body if m.kind == _SK.Instance and m.name == "u")
+    mm = ModuleMapper(_type_fn)
+    comp = mm.map(u)
+    assert comp is not None, [e.message for e in mm.reporter.errors]
+    assert ("desc", "item") in [(c.path[0], c.method) for c in comp.proc_blocks[0].port_calls]
+
+
+GFORM_CAST = """
+interface rv_if #(type T = logic) (input logic clk, input logic rst);
+  T data, item; logic valid, ready, has, room;
+  function automatic void load(input T d); endfunction
+  function automatic void pop(); endfunction
+  modport cons (input valid, data, output ready, input has, input item, import pop);
+  modport prod (output valid, data, input ready, input room, import load);
+endinterface
+package tp; typedef struct packed { logic [7:0] a; } desc_t; endpackage
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  always_ff @(posedge clk) if (rst) begin end else begin
+    if (desc.has && out.room) begin : go out.load(8'(@E@)); desc.pop(); end
+  end
+endmodule
+module top (input logic clk, rst);
+  rv_if #(.T(tp::desc_t)) a (.*); rv_if #(.T(logic [7:0])) b (.*);
+  eng u (.clk, .rst, .desc(a), .out(b));
+endmodule
+"""

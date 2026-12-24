@@ -547,7 +547,7 @@ class _ProcExprMapper(ExprMapper):
                 # A nested use (``r.item.data``) has no syntax of its own:
                 # the receiver then comes from the enclosing select.
                 syn = sv_expr.syntax if sv_expr.syntax is not None else getattr(self, "_hv_syntax", None)
-                rcv = str(syn).strip().split(".")[0].strip() if syn is not None else None
+                rcv = str(syn).strip(" (").split(".")[0].strip() if syn is not None else None
                 if rcv is not None and o._ifelems:
                     rcv = self._elem(rcv.split("[")[0].strip(), sv_expr.symbol) or rcv
                 name = sv_expr.symbol.name

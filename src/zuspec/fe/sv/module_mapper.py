@@ -73,6 +73,7 @@ from zuspec.ir.core.data_type import DataTypeArray, DataTypeComponent
 from zuspec.ir.core.expr import (ExprAttribute, ExprBin, ExprCompare, ExprCall, ExprConcat, ExprConstant,
                                  ExprHierarchical, ExprRefLocal, ExprRefUnresolved, ExprUnary, BinOp, UnaryOp,
                                  ExprBool, BoolOp)
+from zuspec.ir.core.fields import FieldInOut
 from zuspec.ir.core.protocol_hub import ApiEndpoint
 from zuspec.ir.core.proc_block import PortCall, ProcBlock, ProcKind
 from zuspec.ir.core.stmt import StmtAnnAssign, StmtIf, StmtWhile
@@ -157,11 +158,15 @@ class ModuleMapper:
 
     :param type_fn: maps a slang type to an IR type (a block local's, and
         a port's item type)
-    :param name: the component's IR type name (default: the module's)"""
+    :param name: the component's IR type name (default: the module's)
+    :param inputs: accept plain inputs at a P-form module: each is a
+        ``FieldInOut`` in ``fields``, read as ``ExprRefLocal(name)``. Only for
+        a caller that gives them their values; else they are errors."""
 
     def __init__(self, type_fn: Callable, reporter: Optional[ErrorReporter] = None,
-                 config: Optional[SVToZuspecConfig] = None):
+                 config: Optional[SVToZuspecConfig] = None, inputs: bool = False):
         self.type_fn = type_fn
+        self.inputs = inputs
         self.reporter = reporter or ErrorReporter()
         self.config = config or SVToZuspecConfig()
 
@@ -223,6 +228,7 @@ class ModuleMapper:
         ifports = {}
         self._elems, self._objects = {}, {}
         always, always_ff, assigns, nets = [], [], [], []
+        inputs = {}         # plain inputs: name -> its port
         state = []          # module-level variables: the process's state
         for m in self._flat_members(mod, body):
             k = m.kind
@@ -247,7 +253,12 @@ class ModuleMapper:
                     if pname != m.name:
                         self._elems[m.name, ch.hierarchicalPath] = pname
             elif k == _SK.Port:
-                if m.name not in CLOCK_RESET:
+                if m.name in CLOCK_RESET:
+                    pass
+                elif self.inputs and m.direction == pyslang.ast.ArgumentDirection.In \
+                        and m.type.canonicalType.isIntegral:
+                    inputs[m.name] = m
+                else:
                     self._err(f"{mod}.{m.name}", "a pin port other than clk/rst (a "
                               "P-form module talks through rv_if ports only)")
             elif k == _SK.ProceduralBlock:
@@ -259,6 +270,8 @@ class ModuleMapper:
                               "has one sequential always process)")
                     continue
                 always.append(m)
+            elif m.name in inputs and k in (_SK.Variable, _SK.Net):
+                pass                # the port, seen from inside
             elif k == _SK.Variable:
                 # Written only by the one process (no assign, no other
                 # block): a local of run() declared before its loop, so it
@@ -271,6 +284,9 @@ class ModuleMapper:
             elif k == _SK.Instance:
                 self._err(f"{mod}.{m.name}", "an instance in a P-/G-form module")
         if always_ff:
+            for n in inputs:
+                self._err(f"{mod}.{n}", "a pin port other than clk/rst (plain inputs are read "
+                          "at a P-form module only)")
             return self._gmodule(mod, name, inst, eps, ifports, always + always_ff,
                                  state, assigns, nets)
         if self._elems:
@@ -286,7 +302,9 @@ class ModuleMapper:
         blk, funcs, consts = self._run(mod, always[0], ifports, state)
         if blk is None:
             return None
-        return DataTypeComponent(name=name or mod, super=None, fields=[],
+        fields = [FieldInOut(name=n, datatype=self.type_fn(p.type), is_out=False,
+                             loc=self._locs.at(p.location)) for n, p in inputs.items()]
+        return DataTypeComponent(name=name or mod, super=None, fields=fields,
                                  api_endpoints=eps, proc_blocks=[blk],
                                  proc_funcs=funcs, proc_consts=consts,
                                  shared_objects=list(self._objects.values()))
