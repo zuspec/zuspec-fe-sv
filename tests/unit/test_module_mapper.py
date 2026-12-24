@@ -698,6 +698,26 @@ def test_pform_plain_inputs():
     assert sum("pin port other than clk/rst" in e for e in errs) == 2
 
 
+@pytest.mark.parametrize("simulation, text, ok", [
+    (True, 'initial if ($bits(tp::desc_t) != 7) $fatal(1, "%m: width");', True),
+    (True, "bit [7:0] y; initial y = 8'd3;", False),             # a start value would be lost
+    (True, "bit [7:0] y; initial y++;", False),
+    (True, 'initial begin @(posedge clk); $display("late"); end', False),
+    (True, 'final $display("end");', False),
+    (False, 'initial if ($bits(tp::desc_t) != 7) $fatal(1, "%m: width");', False),
+])
+def test_initial_check_left_out(simulation, text, ok):
+    """For simulation, an `initial` that only checks is not part of the process."""
+    c, inst = _compile(_wrap(GOOD.replace("endmodule", text + "\nendmodule")))
+    mm = ModuleMapper(_type_fn, simulation=simulation)
+    comp = mm.map(inst)
+    errs = [e.message for e in mm.reporter.errors]
+    if ok:
+        assert errs == [] and len(comp.proc_blocks) == 1
+    else:
+        assert any("one sequential always process" in e for e in errs), errs
+
+
 def test_pform_other_pins_refused():
     _, errs = _inputs("input bit [2:0] who", "output bit [2:0] who", ", .who(), .d0('0)")
     assert any("eng.who" in e and "pin port" in e for e in errs), errs

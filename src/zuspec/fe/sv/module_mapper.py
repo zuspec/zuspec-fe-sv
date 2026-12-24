@@ -153,6 +153,40 @@ def _calls(x, out: List[PortCall]) -> None:
                 _calls(v, out)
 
 
+def _waits(block) -> bool:
+    """Can the procedural *block* take time, or call a task, which could?"""
+    found = []
+
+    def visit(n):
+        if n.kind in (_STK.Timed, _STK.Wait, _STK.WaitFork, _STK.WaitOrder):
+            found.append(n)
+        elif n.kind == pyslang.ast.ExpressionKind.Call and not n.isSystemCall \
+                and n.subroutineKind == pyslang.ast.SubroutineKind.Task:
+            found.append(n)
+
+    block.body.visit(visit)
+    return bool(found)
+
+
+def _only_checks(block) -> bool:
+    """Is the procedural *block* an `initial` that neither waits nor changes
+    anything (a check of the parameters, a message)? Calls of functions of the
+    source count as changes: what they do is not looked at."""
+    if block.procedureKind != pyslang.ast.ProceduralBlockKind.Initial or _waits(block):
+        return False
+    found = []
+    ek, uo = pyslang.ast.ExpressionKind, pyslang.ast.UnaryOperator
+    steps = (uo.Preincrement, uo.Predecrement, uo.Postincrement, uo.Postdecrement)
+
+    def visit(n):
+        if n.kind == ek.Assignment or n.kind == ek.Call and not n.isSystemCall \
+                or n.kind == ek.UnaryOp and n.op in steps:
+            found.append(n)
+
+    block.body.visit(visit)
+    return not found
+
+
 class ModuleMapper:
     """Maps an elaborated P-form module instance to a ``DataTypeComponent``.
 
@@ -161,12 +195,16 @@ class ModuleMapper:
     :param name: the component's IR type name (default: the module's)
     :param inputs: accept plain inputs at a P-form module: each is a
         ``FieldInOut`` in ``fields``, read as ``ExprRefLocal(name)``. Only for
-        a caller that gives them their values; else they are errors."""
+        a caller that gives them their values; else they are errors.
+    :param simulation: the result only runs, it is not made into hardware:
+        leave out an ``initial`` that only checks something"""
 
     def __init__(self, type_fn: Callable, reporter: Optional[ErrorReporter] = None,
-                 config: Optional[SVToZuspecConfig] = None, inputs: bool = False):
+                 config: Optional[SVToZuspecConfig] = None, inputs: bool = False,
+                 simulation: bool = False):
         self.type_fn = type_fn
         self.inputs = inputs
+        self.simulation = simulation
         self.reporter = reporter or ErrorReporter()
         self.config = config or SVToZuspecConfig()
 
@@ -264,6 +302,8 @@ class ModuleMapper:
             elif k == _SK.ProceduralBlock:
                 if m.procedureKind == pyslang.ast.ProceduralBlockKind.AlwaysFF:
                     always_ff.append(m)
+                    continue
+                if self.simulation and _only_checks(m):
                     continue
                 if m.procedureKind != pyslang.ast.ProceduralBlockKind.Always:
                     self._err(mod, f"a {m.procedureKind.name} block (a P-form module "

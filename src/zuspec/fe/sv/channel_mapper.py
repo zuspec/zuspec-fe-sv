@@ -37,11 +37,10 @@ import pyslang
 
 from zuspec.ir.core.item_channel import ChannelEnd, ItemChannel
 from zuspec.fe.sv.error import ErrorReporter
-from zuspec.fe.sv.module_mapper import RV_IF, RV_MODPORTS, port_elements
+from zuspec.fe.sv.module_mapper import RV_IF, RV_MODPORTS, _waits, port_elements
 from zuspec.fe.sv.source_loc import SourceLoc
 
 _SK = pyslang.ast.SymbolKind
-_ST = pyslang.ast.StatementKind
 RV_SLOT = "rv_slot"
 _ROLES = ("valid", "ready", "data")
 #: What a module that only wraps a slot may have in it.
@@ -112,21 +111,6 @@ def _module(inst) -> str:
     d = inst.definition
     lib = getattr(d, "sourceLibrary", None)
     return f"module {d.name}" + (f" of library {lib.name}" if lib and lib.name != "work" else "")
-
-
-def _waits(block) -> bool:
-    """Can the procedural *block* take time, or call a task, which could?"""
-    found = []
-
-    def visit(n):
-        if n.kind in (_ST.Timed, _ST.Wait, _ST.WaitFork, _ST.WaitOrder):
-            found.append(n)
-        elif n.kind == pyslang.ast.ExpressionKind.Call and not n.isSystemCall \
-                and n.subroutineKind == pyslang.ast.SubroutineKind.Task:
-            found.append(n)
-
-    block.body.visit(visit)
-    return bool(found)
 
 
 def _is_slot(inst) -> bool:
