@@ -68,12 +68,12 @@ from typing import Dict, List, Optional, Tuple
 import pyslang
 
 from zuspec.ir.core.domain import DomainRef
-from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprCast, ExprConcat, ExprHierarchical,
+from zuspec.ir.core.expr import (ExprAttribute, ExprAwait, ExprCall, ExprCast, ExprConcat, ExprConstant, ExprHierarchical,
                                  ExprHierarchicalElem)
 from zuspec.ir.core.fields import SignalDirection
 from zuspec.ir.core.data_type import DataTypeInt, Function
 from zuspec.ir.core.proc_block import (ApiImpl, ExprInReset, PortCall, ProcBlock, ProcConst,
-                                       ProcKind, SyncXingUse)
+                                       ProcKind, SharedObject, SyncXingUse)
 from zuspec.ir.core.stmt import Arg, Arguments, StmtAssign
 from zuspec.fe.sv.config import SVToZuspecConfig
 from zuspec.fe.sv.error import ErrorReporter
@@ -133,6 +133,16 @@ def _receiver(e) -> Optional[str]:
     tok = getattr(rcv, "identifier", None)
     s = tok.valueText if tok is not None else str(rcv).strip()
     return s if s.isidentifier() else None
+
+
+def _shared(sym):
+    """The interface instance in which *sym* is declared, None if it is not
+    in one, or in a channel (an ``rv_if``)."""
+    body = getattr(getattr(sym, "parentScope", None), "containingInstance", None)
+    d = getattr(body, "definition", None)
+    if d is None or d.definitionKind != pyslang.ast.DefinitionKind.Interface or d.name == "rv_if":
+        return None
+    return body.parentInstance
 
 
 def _api_local(sym) -> bool:
@@ -510,8 +520,11 @@ class _ProcExprMapper(ExprMapper):
 
     def _map_expression(self, sv_expr):
         o = self._owner
-        if o._ifports and sv_expr is not None:
+        if (o._ifports or o._objects is not None) and sv_expr is not None:
             k = getattr(sv_expr, "kind", None)
+            if k == _EK.NamedValue and o._objects is not None \
+                    and sv_expr.symbol.kind == pyslang.ast.SymbolKind.EnumValue:
+                return self._object_value(sv_expr)      # a constant, by value as a parameter
             if k == _EK.NamedValue and o._subst:
                 # G-form: an ``assign``ed variable or an initialized
                 # ``wire`` is its driver, substituted at each use.
@@ -546,6 +559,13 @@ class _ProcExprMapper(ExprMapper):
                         return None
                     return ExprCall(func=ExprAttribute(value=ExprHierarchical(
                         elements=[ExprHierarchicalElem(name=rcv)]), attr=name), args=[])
+                if _shared(sv_expr.symbol) is not None:
+                    return self._object_value(sv_expr)
+                if o._objects is not None:
+                    self.error_reporter.error(
+                        f"'{str(sv_expr.syntax or sv_expr.symbol.hierarchicalPath).strip()}': outside "
+                        f"the module, and not in a shared object (an interface that is no channel)")
+                    return None
         return super()._map_expression(sv_expr)
 
     def _elem(self, port, member):
@@ -556,11 +576,69 @@ class _ProcExprMapper(ExprMapper):
         elems = self._owner._ifelems
         return elems.get((port, path)) or elems.get((port, path.rpartition(".")[0]))
 
+    def _object_value(self, sv_expr):
+        """A member of a shared object (or an enum constant), read: a parameter or an enum constant
+        is its value, a variable a call with no arguments."""
+        sym = sv_expr.symbol
+        if sym.kind in (pyslang.ast.SymbolKind.Parameter, pyslang.ast.SymbolKind.EnumValue):
+            if not sym.type.isIntegral:
+                self.error_reporter.error(f"'{sv_expr.syntax}': a parameter of type {sym.type}")
+                return None
+            return ExprConstant(value=int(sym.value.value), width=sym.type.bitWidth,
+                                signed=bool(sym.type.isSigned))
+        return self._object_call(sv_expr, sym, sv_expr.type, (), [])
+
+    def _object_type(self, t):
+        """The IR type of an argument or result: a packed struct by name, else
+        an integer (a typedef's name in an interface does not say its width:
+        that may depend on the instance's parameters)."""
+        c = t.canonicalType
+        if not c.isIntegral:
+            return None
+        if c.isStruct or c.isPackedUnion:
+            return self.type_fn(t)
+        return DataTypeInt(bits=int(t.bitWidth), signed=bool(t.isSigned))
+
+    def _object_call(self, sv_expr, sym, ret, params, args):
+        """The call of *sym*, a method or variable of a shared object, and its
+        signature in the object's ``methods``."""
+        inst = _shared(sym)
+        o, name, path = self._owner, inst.name, str(inst.hierarchicalPath)
+        obj = o._objects.setdefault(name, SharedObject(name=name, path=path,
+                                                       api=inst.definition.name))
+        if obj.path != path or name in o._ifports:
+            self.error_reporter.error(f"'{sv_expr.syntax}': '{name}' is {path} here, and "
+                                      f"{'a port' if name in o._ifports else obj.path} elsewhere "
+                                      "in this module")
+            return None
+        if not any(m.name == sym.name for m in obj.methods):
+            decl = []
+            for a in params:
+                dt = self._object_type(a.type)
+                if dt is None:
+                    self.error_reporter.error(f"'{obj.api}.{sym.name}': argument '{a.name}' has "
+                                              f"the type {a.type}")
+                    return None
+                decl.append(Arg(arg=a.name, datatype=dt, direction=_DIR.get(a.direction)))
+            dt = None
+            if not ret.isVoid:
+                dt = self._object_type(ret)
+                if dt is None:
+                    self.error_reporter.error(f"'{obj.api}.{sym.name}' has the type {ret}")
+                    return None
+            obj.methods.append(Function(name=sym.name, args=Arguments(args=decl), returns=dt,
+                                        is_task=_is_task(sym)))
+        call = ExprCall(func=ExprAttribute(value=ExprHierarchical(
+            elements=[ExprHierarchicalElem(name=name)]), attr=sym.name), args=args)
+        return ExprAwait(value=call) if _is_task(sym) else call
+
     def _args(self, sv_expr):
         args = []
         for a in sv_expr.arguments:
             if a.kind == _EK.Assignment:        # an output argument: its target
                 a = a.left
+                if self._owner._object_target(a):
+                    return None
             m = self.map_expression(a)
             if m is None:
                 return None
@@ -572,6 +650,10 @@ class _ProcExprMapper(ExprMapper):
         name = getattr(sub, "name", "")
         tc = getattr(sv_expr, "thisClass", None)
         o = self._owner
+        if tc is None and _shared(sub) is not None and o._objects is not None:
+            args = self._args(sv_expr)
+            return None if args is None else \
+                self._object_call(sv_expr, sub, sub.returnType, sub.arguments, args)
         if o._aliases is not None and tc is None and o._ifports:
             # A module's call on an interface port (``desc.get(d)``): the
             # receiver is the port named in the call's syntax
@@ -672,6 +754,8 @@ class _ProcStmtMapper(StmtMapper):
         return super()._map_expression_statement(sv_stmt)
 
     def _map_assignment(self, sv_expr):
+        if self._owner._object_target(sv_expr.left):
+            return None
         al = self._owner._aliases
         if al is not None and sv_expr.left.kind == _EK.NamedValue \
                 and _api_local(sv_expr.left.symbol):
@@ -692,6 +776,8 @@ class _ProcStmtMapper(StmtMapper):
         return r
 
     def _map_incdec(self, sv_expr):
+        if self._owner._object_target(sv_expr.operand):
+            return None
         p = _path(sv_expr.operand)
         if p is not None:
             self._owner._wrote(p)
@@ -747,6 +833,9 @@ class ProcMapper:
         # initialized wire -> its slang driver expression, or a list of
         # (type, driver) for each bit (module_mapper).
         self._subst: Dict[str, object] = {}
+        # The interface instances outside a module that its code names
+        # (None: not a module, or it may use none).
+        self._objects: Optional[Dict[str, SharedObject]] = None
         self.api_impls: List[ApiImpl] = []   # set by map()
         # The package functions and tables the blocks use (set by map()).
         self.funcs: List[Function] = []
@@ -754,6 +843,16 @@ class ProcMapper:
         self._fsubs: Dict[str, object] = {}
         self._params: Dict[str, object] = {}
         self._em.on_param = lambda sym: self._params.setdefault(sym.name, sym)
+
+    def _object_target(self, e) -> bool:
+        """Reports a write to a variable of a shared object *e*."""
+        while e.kind in (_EK.MemberAccess, _EK.ElementSelect, _EK.RangeSelect):
+            e = e.value
+        if self._objects is None or e.kind != _EK.HierarchicalValue or _shared(e.symbol) is None:
+            return False
+        self._em.error_reporter.error(f"'{e.symbol.name}' of '{_shared(e.symbol).name}' is written: "
+                                      "a module changes a shared object only through its methods")
+        return True
 
     def _wrote(self, p: List[str]) -> None:
         if p not in self._writes:

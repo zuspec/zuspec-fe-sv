@@ -45,6 +45,13 @@ the input of the ``guarded_to_task`` pass (scoping §4):
   an ``assign``ed variable and an initialized ``wire`` are substituted at
   their uses; the module's functions go to ``proc_funcs``.
 
+Both forms may use an instance of another interface above the module, by its
+name (``log.add(x)``, ``log.count``): an object shared by all that name it.
+It is in ``shared_objects`` with the signatures of what is used
+(``proc_block.SharedObject``); its parameters are their values, its variables
+are only read, and arguments and results are of integral or packed types.
+``rv_if`` instances are not objects: a module reaches them through its ports.
+
 ``(* fw_choice *)`` before ``module`` says that the module's result may depend
 on when items arrive (an arbiter): ``pragmas['fw_choice']`` of its block.
 
@@ -214,7 +221,7 @@ class ModuleMapper:
         body = inst.body
         eps: List[ApiEndpoint] = []
         ifports = {}
-        self._elems = {}
+        self._elems, self._objects = {}, {}
         always, always_ff, assigns, nets = [], [], [], []
         state = []          # module-level variables: the process's state
         for m in self._flat_members(mod, body):
@@ -281,7 +288,8 @@ class ModuleMapper:
             return None
         return DataTypeComponent(name=name or mod, super=None, fields=[],
                                  api_endpoints=eps, proc_blocks=[blk],
-                                 proc_funcs=funcs, proc_consts=consts)
+                                 proc_funcs=funcs, proc_consts=consts,
+                                 shared_objects=list(self._objects.values()))
 
     def _flat_members(self, mod: str, scope, inside=False):
         """The members of a module, and the assigns in its generate blocks."""
@@ -315,6 +323,7 @@ class ModuleMapper:
         pm._em.error_reporter = pm._sm.error_reporter = rep
         pm._em.locs = self._locs
         pm._aliases, pm._ifports = {}, dict(ifports)
+        pm._objects = self._objects
         try:
             decls = self._state_decls(pm, state)
             for d in stmts[:n]:
@@ -385,7 +394,8 @@ class ModuleMapper:
         if blk is None:
             return None
         return DataTypeComponent(name=name or mod, super=None, fields=[], api_endpoints=eps,
-                                 proc_blocks=[blk], proc_funcs=funcs, proc_consts=consts)
+                                 proc_blocks=[blk], proc_funcs=funcs, proc_consts=consts,
+                                 shared_objects=list(self._objects.values()))
 
     def _actions(self, mod, pb, ifports, state, subst):
         s = pb.body
@@ -404,6 +414,7 @@ class ModuleMapper:
         pm._em.locs = self._locs
         pm._aliases, pm._ifports, pm._subst = {}, dict(ifports), subst
         pm._ifelems = self._elems
+        pm._objects = self._objects
         ctx = pyslang.ast.EvalContext(pb)
         decls, reset, body = [], [], []
         try:

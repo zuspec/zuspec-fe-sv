@@ -591,3 +591,84 @@ module top (input logic clk, rst);
 endmodule
 ''')
     assert any("an array of channels at a P-form module" in e for e in errs), errs
+
+
+# An object above the module: two of them, found by name.
+OBJECT = '''
+package mp; typedef enum bit [2:0] {NONE, ONE = 5} mark_t; endpackage
+interface board #(parameter int ROOM = 3) (input logic clk);
+  typedef enum bit [1:0] {LOW, HIGH} level_t;
+  int total;
+  bit [7:0] table_ [4];
+  tp::desc_t last;
+  function automatic void add(input bit [7:0] by, input level_t level);
+    total += int'(by);
+  endfunction
+  function automatic bit [15:0] sum(input tp::desc_t d); return 16'(total); endfunction
+  function automatic void mark(input mp::mark_t m); endfunction
+  function automatic void say(input string text); endfunction
+  function automatic void both(inout int v); v++; endfunction
+  task automatic pause(input int n, output bit [31:0] at);
+    repeat (n) @(posedge clk);
+    at = total;
+  endtask
+endinterface
+module eng (input logic clk, input logic rst, rv_if.cons desc, rv_if.prod out);
+  import tp::*;
+  function automatic bit more(input bit [7:0] v); return score.total > int'(v); endfunction
+  always begin
+    desc_t d;
+    bit [31:0] t;
+    desc.get(d);
+    score.add(8'(d.n), score.HIGH);
+    score.mark(mp::ONE);
+    if (score.total < score.ROOM && more(d.a)) score.pause(2, t);
+    d = score.last;
+    out.put(8'(score.sum(d)) + d.a);
+  end
+endmodule
+'''
+
+
+def _object_src(old="", new=""):
+    return _wrap(OBJECT.replace(old, new)).replace(
+        "  rv_if #(.T(tp::desc_t))", "  board score (.clk(clk));\n  board other (.clk(clk));\n  rv_if #(.T(tp::desc_t))")
+
+
+def test_pform_shared_object():
+    comp, errs = _map(_object_src())
+    assert errs == []
+    (obj,) = comp.shared_objects
+    assert (obj.name, obj.path, obj.api) == ("score", "top.score", "board")
+    sig = {m.name: (m.is_task, [(a.arg, a.direction.name, a.datatype) for a in m.args.args],
+                    m.returns) for m in obj.methods}
+    u8, i32 = DataTypeInt(bits=8, signed=False), DataTypeInt(bits=32, signed=True)
+    assert set(sig) == {"add", "mark", "total", "pause", "last", "sum"}
+    assert sig["add"][0] is False and sig["add"][1][0] == ("by", "INPUT", u8)
+    assert sig["add"][2] is None
+    assert sig["total"] == (False, [], i32)
+    assert sig["pause"] == (True, [("n", "INPUT", i32),
+                                   ("at", "OUTPUT", DataTypeInt(bits=32, signed=False))], None)
+    assert sig["sum"][2] == DataTypeInt(bits=16, signed=False)
+    calls = [(c.path[0], c.method) for c in comp.proc_blocks[0].port_calls]
+    assert calls == [("desc", "get"), ("out", "put")]       # the object is no port
+    nodes = list(_nodes(comp.proc_blocks[0].body))
+    waits = [n.value.func.attr for n in nodes if type(n).__name__ == "ExprAwait"]
+    assert waits == ["get", "pause", "put"]
+    consts = [(n.value, n.width) for n in nodes if type(n).__name__ == "ExprConstant"]
+    assert (3, 32) in consts and (5, 3) in consts and (1, 2) in consts      # ROOM, ONE, HIGH
+
+
+@pytest.mark.parametrize("old, new, text", [
+    ("d = score.last;", "score.total = 3;", "'total' of 'score' is written"),
+    ("d = score.last;", "score.table_[1] = 3;", "'table_' of 'score' is written"),
+    ("d = score.last;", "score.total++;", "'total' of 'score' is written"),
+    ("score.pause(2, t);", "score.pause(2, score.total);", "'total' of 'score' is written"),
+    ("d = score.last;", 'score.say("x");', "'board.say': argument 'text' has the type string"),
+    ("d = score.last;", "d.a = score.table_[1];", "'board.table_' has the type"),
+    ("d = score.last;", "d.a = c_out.data;", "c_out"),
+])
+def test_pform_shared_object_refused(old, new, text):
+    comp, errs = _map(_object_src(old, new))
+    assert comp is None
+    assert any(text in e for e in errs), errs
